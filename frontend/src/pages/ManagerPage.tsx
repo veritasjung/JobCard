@@ -272,6 +272,11 @@ export default function ManagerPage() {
       setError("근로자 이름을 입력해 주세요.");
       return;
     }
+    // 서버(schemas.WorkerCreate)와 같은 규칙: 한 글자 이름은 AI로 보낼 글에서 가릴 수 없어 받지 않는다.
+    if (Array.from(newWorkerName.trim()).length < 2) {
+      setError("이름은 두 글자 이상으로 입력해 주세요. 한 글자 이름은 AI로 보낼 때 가릴 수 없어요.");
+      return;
+    }
     if (newWorkerCode.trim() && !/^\d{4,12}$/.test(newWorkerCode.trim())) {
       setError("접속 코드는 4~12자리 숫자로 정해 주세요. 비워 두면 자동으로 만들어요.");
       return;

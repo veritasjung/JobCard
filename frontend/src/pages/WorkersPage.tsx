@@ -88,6 +88,11 @@ export default function WorkersPage() {
       setError("이름을 입력해 주세요.");
       return;
     }
+    // 서버(schemas.WorkerCreate)와 같은 규칙: 한 글자 이름은 AI로 보낼 글에서 가릴 수 없어 받지 않는다.
+    if (Array.from(name.trim()).length < 2) {
+      setError("이름은 두 글자 이상으로 입력해 주세요. 한 글자 이름은 AI로 보낼 때 가릴 수 없어요.");
+      return;
+    }
     if (code.trim() && !CODE_RE.test(code.trim())) {
       setError("접속 코드는 4~12자리 숫자로 정해 주세요. 비워 두면 자동으로 만들어요.");
       return;
@@ -203,7 +208,7 @@ export default function WorkersPage() {
   async function removeWorker(id: string, displayName: string) {
     if (!window.confirm(
       `근로자 '${displayName}'을(를) 삭제할까요?\n이 근로자의 배정·수행 기록·동의 기록도 함께 지워지고 되돌릴 수 없어요.\n`
-      + "직무 문장에 적은 이름은 지워지지 않아요 — 직무를 고치거나 지워야 사라져요.\n"
+      + "직무 글에 적은 이 근로자의 이름은 '근로자'로 바뀌어요.\n"
       + "필요하면 먼저 '내보내기'로 데이터를 받아 두세요.",
     )) {
       return;
@@ -213,12 +218,12 @@ export default function WorkersPage() {
     try {
       const result = await api.deleteWorker(id);
       setWorkers((prev) => prev.filter((w) => w.id !== id));
-      // 직무 원문·문장·음성은 사업주 데이터라 근로자 삭제로 지우지 않는다. 이름이 남은 직무를 알려 고치게 한다.
+      // 서버가 직무 글에서 이 근로자의 이름을 '근로자'로 바꿨다(name_mentions = 바꾼 직무). 문장을 확인하게 알린다.
       const mentions = result.name_mentions ?? [];
       let message = `근로자 '${displayName}'을(를) 삭제했습니다.`;
       if (mentions.length > 0) {
         const titles = mentions.map((m) => `'${m.title}'`).join(", ");
-        message += ` 이 이름이 아직 직무 ${mentions.length}개에 남아 있어요: ${titles}. 직무를 고치거나 지워 주세요.`;
+        message += ` 직무 ${mentions.length}개에서 이름을 '근로자'로 바꿨어요: ${titles}. 문장이 자연스러운지 확인해 주세요.`;
       }
       if (result.wal_checkpointed === false) {
         message += " 다른 화면이 데이터를 읽는 중이라 디스크 정리는 다음 정리 작업 때 끝나요.";
@@ -309,9 +314,11 @@ export default function WorkersPage() {
                       )}
                     </p>
                     {w.name_ambiguous && (
-                      // 일반 낱말과 같은 이름은 "컵 하나"의 '하나'까지 바꾸지 않으려고 호칭이 붙은 경우만 가린다.
+                      // 일반 낱말과 같은 이름은 같은 글자의 낱말까지 가려지고, 예전 한 글자 이름은 다 가리지 못한다.
                       <p className="text-xs text-signal-red">
-                        이름이 일반 낱말과 같아요. AI에 보낼 직무 문장에는 이름 대신 '근로자'라고 쓰거나 '{w.display_name} 씨'처럼 호칭을 붙여 주세요.
+                        {Array.from(w.display_name.trim()).length < 2
+                          ? "한 글자 이름은 AI로 보낼 때 다 가리지 못해요. 두 글자 이상으로 바꿔 주세요."
+                          : "이름이 일반 낱말과 같아 AI로 보낼 때 같은 글자의 낱말도 가려져요. 직무 문장에는 이름 대신 '근로자'라고 써 주세요."}
                       </p>
                     )}
                   </div>

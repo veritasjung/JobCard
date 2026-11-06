@@ -175,7 +175,7 @@ def _key_in_use(db: Session, kind: str, storage_key: str) -> bool:
         MediaFile.kind == kind, MediaFile.storage_key == storage_key)) > 0
 
 
-def release(db: Session, media_ids) -> int:
+def release(db: Session, media_ids, *, unlink_tts: bool = False) -> int:
     """단계에서 떼어 낸 media를 바로 정리한다. 반드시 단계 변경을 커밋한 뒤에 부른다. 지운 레코드 수를 돌려준다.
 
     - 다른 단계가 아직 쓰는 레코드는 남긴다(사진은 update_step으로 여러 단계에 붙일 수 있다).
@@ -184,6 +184,9 @@ def release(db: Session, media_ids) -> int:
       새 UUID라 다른 요청이 같은 파일을 새로 쓰려는 경합이 없다.
     - TTS 파일은 지우지 않고 gc(유예시간)에 맡긴다. 같은 사업장의 다른 요청이 같은 문장의 캐시를 막 다시 쓰는
       중일 수 있다(tts.synthesize_tts가 수정 시각을 갱신하고, gc는 그 시각을 본다).
+    - unlink_tts=True면 TTS 파일도 (다른 레코드가 같은 키를 쓰지 않을 때) 바로 지운다. 근로자 삭제 때 이름이 든
+      문장의 음성에만 쓴다 — 삭제된 사람의 이름이 든 mp3를 유예시간 동안 남겨 두지 않기 위해서다. 그 문장은
+      이름을 지운 문장으로 바뀌었으므로 같은 캐시를 다시 쓰려는 요청과의 경합도 거의 없다.
     """
     ids = [i for i in dict.fromkeys(media_ids) if i]
     removed = 0
@@ -198,7 +201,7 @@ def release(db: Session, media_ids) -> int:
         if not result.rowcount:
             continue
         removed += 1
-        if kind == KIND_PHOTO and not _key_in_use(db, kind, key):
+        if (kind == KIND_PHOTO or unlink_tts) and not _key_in_use(db, kind, key):
             path = media_path(kind, key)
             if path is not None:
                 path.unlink(missing_ok=True)

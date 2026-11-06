@@ -12,6 +12,7 @@
   개인정보 보호(Phase 0.2) — docs/privacy/data-map.md 참고.
 - (0004) MediaFile(사진·TTS 소유 레코드), Step.symbol_media_id/tts_media_id, Step.tts_audio_url 제거.
   파일은 단기 서명 URL로만 나간다(media.py). DB에는 URL이 아니라 media id와 상대 키만 둔다.
+- (0005) WorkerNameHistory(옛 표시 이름) — 이름을 바꾼 뒤에도 옛 실명을 가리기 위해.
 """
 from __future__ import annotations
 
@@ -213,6 +214,23 @@ class WorkerConsent(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # 동의 수령을 기록한 사업주 id.
     recorded_by: Mapped[str] = mapped_column(ForeignKey("employers.id"), index=True)
+
+
+class WorkerNameHistory(Base):
+    """근로자의 옛 표시 이름(이름을 바꾸기 전 이름).
+
+    왜: 이름을 바꿔도 이미 저장된 직무 원문·문장에는 옛 실명이 남아 있다. 가리기 명단이 현재 이름뿐이면
+    그 옛 실명이 후보 검색·단계 추가·코칭 요청에 실려 해외 LLM으로 나갔다(검증 지적). 그래서 옛 이름도
+    가리기·최종 게이트 대상에 넣는다(privacy.employer_people).
+    근로자를 삭제하면 이 기록도 함께 지운다 — 삭제 뒤에는 이름을 어디에도 보관하지 않는다(main.delete_worker).
+    """
+    __tablename__ = "worker_name_history"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    worker_id: Mapped[str] = mapped_column(ForeignKey("workers.id"), index=True)
+    # 사업장 단위로 한 번에 읽으므로(가리기 명단) 사업주 id도 둔다.
+    employer_id: Mapped[str] = mapped_column(ForeignKey("employers.id"), index=True)
+    name: Mapped[str] = mapped_column(String)
+    changed_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
 
 class AccessAuditLog(Base):

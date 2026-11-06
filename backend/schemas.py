@@ -6,7 +6,18 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from textnorm import clean_display_name
+
 MAX_RAW_INPUT = 2000
+# 표시 이름 최소 글자 수(정규화 뒤). privacy.MIN_NAME_LEN과 같아야 한다 — 한 글자 이름은 거의 모든 문장에 걸려
+# AI로 보낼 글에서 가릴 수 없다(검증 지적: 한 글자 이름 근로자의 실명이 모든 경로로 나갔다).
+MIN_DISPLAY_NAME = 2
+DISPLAY_NAME_TOO_SHORT = "이름은 두 글자 이상으로 입력해 주세요. 한 글자 이름은 AI로 보낼 때 가릴 수 없어요."
+
+
+def _normalized_display_name(v):
+    """NFC·제어/보이지 않는 문자 제거·공백 정리 뒤의 이름. 저장된 이름이 정규화돼 있어야 가리기가 같은 글자를 찾는다."""
+    return clean_display_name(v) if isinstance(v, str) else v
 
 
 # --- 인증 ---
@@ -93,6 +104,14 @@ class WorkerCreate(BaseModel):
     def _blank_is_none(cls, v):
         return None if isinstance(v, str) and not v.strip() else v
 
+    @field_validator("display_name")
+    @classmethod
+    def _display_name(cls, v: str) -> str:
+        v = _normalized_display_name(v)
+        if len(v) < MIN_DISPLAY_NAME:
+            raise ValueError(DISPLAY_NAME_TOO_SHORT)
+        return v
+
 
 class WorkerUpdate(BaseModel):
     """근로자 정보 수정. 보낸 필드만 바꾼다."""
@@ -101,6 +120,18 @@ class WorkerUpdate(BaseModel):
     note: str | None = Field(default=None, max_length=300)
     # "AI 코칭에 메모 사용" — 사업주가 명시적으로 켜야 한다(기본 false).
     ai_note_allowed: bool | None = None
+
+    @field_validator("display_name")
+    @classmethod
+    def _display_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = _normalized_display_name(v)
+        if not v:
+            return None  # 공백만 보낸 경우는 예전처럼 "바꾸지 않음"
+        if len(v) < MIN_DISPLAY_NAME:
+            raise ValueError(DISPLAY_NAME_TOO_SHORT)
+        return v
 
 
 ConsentType = Literal["personal_info", "ai_processing"]

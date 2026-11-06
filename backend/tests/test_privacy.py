@@ -582,14 +582,19 @@ def test_task_context_is_masked_for_ai_but_stored_as_written(client, capture):
 # --- 7. 검증 지적 보완(Phase 0.2 fix) ------------------------------------------
 
 def test_common_word_name_does_not_mask_ordinary_words(client, capture):
-    """근로자 이름이 '하나'여도 '하나씩'·'하나하나'·'컵 하나' 같은 낱말은 바뀌면 안 된다.
-    예전에는 '컵을 근로자 A씩 꺼내서 근로자 A근로자 A 닦으세요.'가 LLM으로 갔다."""
+    """(4차 검증 뒤 방침 변경) 근로자 이름이 '하나'면 '하나씩'·'하나하나'·'컵 하나'의 '하나'도 가린다.
+
+    예전에는 낱말을 살리려고 호칭이 붙은 경우만 가렸는데, 그 때문에 '하나가 컵을 닦아'의 실명이 그대로 LLM으로
+    갔다. 실명 보호가 우선이라 낱말이 가려지는 품질 손해는 감수한다(fail-closed). 대신 저장되는 글은 사업주가
+    쓴 그대로 돌아와야 하고, 사업주 화면에는 경고(name_ambiguous)를 띄운다."""
     token = _new_employer(client)
     wid = _create_worker(client, token, "하나")
     r = client.post("/api/tasks", json={"raw_input": "컵을 하나씩 꺼내서 하나하나 닦으세요. 컵 하나를 두세요."},
                     headers=auth(token))
     assert r.status_code == 201, r.text
-    assert capture.calls[0][1]["raw_input"] == "컵을 하나씩 꺼내서 하나하나 닦으세요. 컵 하나를 두세요."
+    assert capture.calls[0][1]["raw_input"] == "컵을 근로자 A씩 꺼내서 근로자 A근로자 A 닦으세요. 컵 근로자 A를 두세요."
+    assert "하나" not in capture.dump()
+    assert r.json()["steps"][0]["sentence"] == "컵을 하나씩 꺼내서 하나하나 닦으세요."
 
     # 호칭이 붙어 이름이 분명할 때는 가린다.
     capture.calls.clear()
@@ -615,11 +620,12 @@ def test_name_is_masked_only_at_word_boundaries():
     # 보고 그대로 뒀는데, 같은 규칙 때문에 "팀장김민지가"·"김민지와박지수"의 실명이 LLM으로 갔다.
     assert p.mask("홍길동동 상자") == "근로자 A동 상자"
     assert p.mask("대김지우 상자") == "대근로자 B 상자"
-    # 경계 규칙은 낱말과 헷갈릴 수 있는 2음절 이름에만 남는다 — 앞뒤에 글자가 붙어 다른 낱말이면 그대로 둔다.
+    # (4차 검증 뒤 방침 변경) 2음절 이름의 경계 규칙(허용 목록)도 없앴다. "팀장민지가"·"민지언니가"처럼 목록에
+    # 없는 꼴의 실명이 그대로 나갔기 때문이다. 앞뒤에 글자가 붙어 다른 낱말처럼 보여도 가린다(fail-closed).
     q = Pseudonymizer(["민지"])
     assert q.mask("민지에게서 받으세요.") == "근로자 A에게서 받으세요."
-    assert q.mask("민지동 상자") == "민지동 상자"
-    assert q.mask("대민지 상자") == "대민지 상자"
+    assert q.mask("민지동 상자") == "근로자 A동 상자"
+    assert q.mask("대민지 상자") == "대근로자 A 상자"
 
 
 def test_unmask_accepts_spacing_variants_and_drops_unknown_alias(client, monkeypatch):
@@ -642,7 +648,9 @@ def test_unmask_accepts_spacing_variants_and_drops_unknown_alias(client, monkeyp
     task = r.json()
     assert task["title"] == "홍길동 직무"
     assert task["steps"][0]["sentence"] == "홍길동 님은 상자를 옮기세요."
-    assert task["steps"][1]["sentence"] == "홍길동와 근로자는 수량을 세세요."
+    # (4차 검증 뒤 방침 변경) 이 요청에서 만들지 않은 별칭 모양("근로자 Q")은 그대로 둔다. '근로자'로 바꾸면
+    # 사업주가 쓴 "근로자 B조" 같은 글까지 망가졌다(검증 지적). 실명이 아니므로 남아도 개인정보 문제는 없다.
+    assert task["steps"][1]["sentence"] == "홍길동와 근로자 Q는 수량을 세세요."
 
 
 def test_one_off_actions_are_always_audited(client, capture):
@@ -743,8 +751,10 @@ def test_latin_name_is_masked_case_insensitively_with_compound_particles():
     p = Pseudonymizer(["John"])
     assert p.mask("John에게는 컵을") == "근로자 A에게는 컵을"
     assert p.mask("john은 컵을, JOHN도요") == "근로자 A은 컵을, 근로자 A도요"
-    # 다른 낱말의 일부는 그대로 둔다.
-    assert p.mask("Johnson 상자") == "Johnson 상자"
+    # (4차 검증 뒤 방침 변경) 라틴 이름도 부분 문자열로 가린다 — 최종 게이트가 같은 규칙으로 검사하므로
+    # "Johnson"을 남기면 게이트가 매번 막는다. 별칭 뒤가 라틴 글자면 한 칸 띄워 "근로자 AS…"로 읽히지 않게 한다.
+    assert p.mask("Johnson 상자") == "근로자 A son 상자"
+    assert p.unmask("근로자 A son 상자") == "Johnson 상자"
     # 대소문자만 다른 이름은 같은 사람으로 보고 별칭을 하나만 만든다.
     assert Pseudonymizer(["John", "john"]).mask("john") == "근로자 A"
 
@@ -755,9 +765,9 @@ def test_unmask_keeps_ordinary_uppercase_words():
     p = Pseudonymizer(["홍길동"])
     assert p.unmask("근로자 ID를 확인하고 근로자 OK 사인을 받고 근로자 TV를 끄세요.") == \
         "근로자 ID를 확인하고 근로자 OK 사인을 받고 근로자 TV를 끄세요."
-    # 만든 별칭은 되돌리고, 지어낸 한 글자 별칭은 '근로자'로 바꾼다.
+    # 만든 별칭은 되돌린다. (4차 검증 뒤 방침 변경) 만들지 않은 별칭 모양("근로자 C")은 그대로 둔다.
     assert p.mask("홍길동") == "근로자 A"
-    assert p.unmask("근로자 A와 근로자 C") == "홍길동와 근로자"
+    assert p.unmask("근로자 A와 근로자 C") == "홍길동와 근로자 C"
     # 두 글자 별칭은 실제로 만든 것만 되돌린다.
     many = Pseudonymizer([f"근로자이름{i:02d}" for i in range(28)])
     assert many.mask("근로자이름27 님") == "근로자 AB 님"
@@ -923,7 +933,8 @@ def test_spaced_and_latin_names_are_masked_without_tail_list():
     p = Pseudonymizer(["김 민지", "John"])
     assert p.mask("팀장김 민지라서 천천히") == "팀장근로자 A라서 천천히"
     assert p.mask("John에겐 컵, john이니까 천천히, 팀장John잖아") == "근로자 B에겐 컵, 근로자 B이니까 천천히, 팀장근로자 B잖아"
-    assert p.mask("Johnson 상자") == "Johnson 상자"
+    # (4차 검증 뒤 방침 변경) 라틴 이름도 부분 문자열로 가린다(위 test_latin_name… 참고).
+    assert p.mask("Johnson 상자") == "근로자 B son 상자"
 
 
 @pytest.mark.parametrize("tail", _LEAKING_FORMS)
@@ -984,7 +995,10 @@ def test_unmask_restores_only_aliases_this_request_produced():
     from privacy import Pseudonymizer
     p = Pseudonymizer(["홍길동", "김영희"])
     assert p.mask("홍길동 씨는 상자를") == "근로자 A 씨는 상자를"
-    assert p.unmask("근로자 A 씨와 근로자 B 씨") == "홍길동 씨와 근로자 씨"
+    # 원문에 없던 근로자(김영희)의 별칭은 실명으로 되돌리지 않는다. (4차 검증 뒤 방침 변경) 그 별칭 모양은
+    # '근로자'로 바꾸지 않고 그대로 둔다 — 사업주 글이 몰래 바뀌는 일을 없애기 위해서다.
+    assert p.unmask("근로자 A 씨와 근로자 B 씨") == "홍길동 씨와 근로자 B 씨"
+    assert "김영희" not in p.unmask("근로자 A 씨와 근로자 B 씨")
 
 
 def test_worker_list_audits_each_listed_worker_with_polling_dedupe(client):

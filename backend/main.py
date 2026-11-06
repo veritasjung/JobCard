@@ -12,6 +12,8 @@
 - /api/performance-logs: (assignment, step) 업서트 + 완료 집계
 - (Phase 0.2) AI 하네스로 보내는 요청의 근로자 실명은 별칭으로 바꾸고(privacy.Pseudonymizer), 메모는 허용·동의가
   있을 때만 보낸다. 근로자 개인 데이터 열람은 접근 감사 로그에 남긴다. 동의 기록·내보내기·삭제 API.
+- (Phase 0.2 보완) AI 하네스 호출은 모두 ai_gateway를 거친다 — 보내기 직전에 실명이 남았는지 마지막으로 검사해
+  남았으면 AI를 부르지 않는다. 이 파일에서 ai_client를 직접 부르지 않는다.
 """
 from __future__ import annotations
 
@@ -37,7 +39,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 from aac_assets import get_aac_image_dir, public_aac_url
 
-import ai_client
+import ai_gateway
 from auth import (
     check_production_config,
     code_fingerprint,
@@ -52,9 +54,15 @@ from auth import (
 import db_migrate
 from codes import normalize_workplace_code
 from database import checkpoint_wal, get_db
-from models import Assignment, Employer, MediaFile, PerformanceLog, Step, Task, Worker, WorkerConsent
+from models import (Assignment, Employer, MediaFile, PerformanceLog, Step, Task, Worker, WorkerConsent,
+                    WorkerNameHistory)
 from privacy import (
+    NameMatcher,
+    Pseudonymizer,
+    employer_people,
     employer_pseudonymizer,
+    name_key,
+    scrub_names,
     has_active_consent,
     is_ambiguous_name,
     policy_version,
@@ -460,8 +468,17 @@ def update_worker(worker_id: str, payload: WorkerUpdate, request: Request,
                   user: dict = Depends(require_employer)) -> WorkerOut:
     """근로자 이름·메모·"AI 코칭에 메모 사용" 허용을 바꾼다. 보낸 필드만 바꾼다."""
     worker = _owned_worker(worker_id, user["sub"], db)
-    if payload.display_name is not None and payload.display_name.strip():
-        worker.display_name = payload.display_name.strip()
+    # display_name은 schemas에서 이미 정규화됐다(빈 값이면 None).
+    if payload.display_name is not None and payload.display_name != worker.display_name:
+        old = worker.display_name
+        # 옛 이름은 저장된 직무 글에 남아 있으므로 가리기 대상으로 계속 둔다(privacy.employer_people).
+        # 새 이름과 비교 키가 같으면(띄어쓰기만 바꿈) 따로 둘 필요가 없다.
+        if name_key(old) and name_key(old) != name_key(payload.display_name):
+            known = {name_key(n) for n in db.scalars(select(WorkerNameHistory.name).where(
+                WorkerNameHistory.worker_id == worker.id)).all()}
+            if name_key(old) not in known:
+                db.add(WorkerNameHistory(worker_id=worker.id, employer_id=worker.employer_id, name=old))
+        worker.display_name = payload.display_name
     if payload.note is not None:
         worker.note = payload.note.strip()
     if payload.ai_note_allowed is not None:
@@ -560,6 +577,8 @@ def export_worker(worker_id: str, request: Request, db: Session = Depends(get_db
             "id": worker.id, "display_name": worker.display_name, "note": worker.note or "",
             "ai_note_allowed": bool(worker.ai_note_allowed), "created_at": _iso(worker.created_at),
             "access_code_hint": worker.access_code_hint,
+            "previous_names": list(db.scalars(select(WorkerNameHistory.name).where(
+                WorkerNameHistory.worker_id == worker_id).order_by(WorkerNameHistory.changed_at)).all()),
         },
         "consents": [_consent_out(c).model_dump(mode="json") for c in consents],
         "assignments": [{
@@ -628,20 +647,23 @@ def worker_active_dates(worker_id: str, request: Request, db: Session = Depends(
 @app.delete("/api/workers/{worker_id}")
 def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db),
                   user: dict = Depends(require_employer)) -> dict:
-    """근로자를 삭제한다. 그 근로자의 배정·수행 로그·동의 기록도 함께 지운다(직무는 사업주 데이터라 유지).
+    """근로자를 삭제한다. 그 근로자의 배정·수행 로그·동의 기록·옛 이름 기록도 함께 지운다(직무는 사업주 데이터라 유지).
 
     개인정보 파기 요건: DB 행만 지우면 SQLite 파일의 빈 페이지와 WAL에 이름·메모가 남는다.
     secure_delete(database.py)로 지운 페이지를 0으로 덮고, 커밋 뒤 WAL을 체크포인트해 옛 프레임도 비운다.
-    근로자 단위로 저장하는 파일은 아직 없다(사진·TTS는 직무 단계 단위 — docs/privacy/data-map.md 참고).
     접근 감사 로그는 보존기간 동안 남기되 근로자 id만 담고 이름은 담지 않는다.
 
-    직무 원문·제목·단계 문장(과 그 문장으로 만든 TTS mp3)에 이름을 적었다면 그건 사업주 데이터라 여기서
-    지우지 않는다. 대신 이름이 들어 있는 직무 목록(name_mentions)을 돌려줘, 사업주가 고치거나 지우게 한다
-    (직무를 고치면 옛 TTS 파일은 미참조가 되어 purge가 지운다).
+    직무는 사업주 데이터라 지우지 않지만, 그 안에 적힌 이 근로자의 이름(현재·옛 이름, 띄어쓰기·유니코드 변형,
+    3음절 이상 성명은 성을 뺀 이름까지)은 "근로자"로 바꿔 지운다. 예전에는 이름이 남은 직무를 알려 주기만 해서,
+    삭제된 근로자의 실명이 뒤의 그림 후보 조회·단계 추가·코칭 요청에 실려 해외 LLM으로 나갔다(검증 지적).
+    바뀐 단계의 음성(mp3)에도 이름이 들어 있으므로 그 단계의 TTS 소유 레코드를 떼고, 다른 레코드가 같은 파일을
+    가리키지 않으면 파일도 바로 지운다(발행할 때 다시 만든다). 보통의 TTS 정리처럼 gc 유예시간을 기다리면
+    삭제된 근로자 이름이 든 음성이 그동안 디스크·백업에 남는다.
+    name_mentions는 이렇게 이름을 지운 직무 목록이다(사업주가 문장을 확인하게).
     WAL 체크포인트가 다른 연결의 읽기 때문에 끝나지 않으면 wal_checkpointed=false로 알린다(purge가 다시 한다).
     """
     worker = _owned_worker(worker_id, user["sub"], db)
-    name_mentions = _tasks_mentioning(db, user["sub"], worker.display_name)
+    name_mentions, stale_tts = _scrub_worker_names(db, user["sub"], worker_id)
     assignment_ids = [a.id for a in db.scalars(
         select(Assignment).where(Assignment.worker_id == worker_id)
     ).all()]
@@ -649,36 +671,99 @@ def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db
         db.execute(delete(PerformanceLog).where(PerformanceLog.assignment_id.in_(assignment_ids)))
         db.execute(delete(Assignment).where(Assignment.worker_id == worker_id))
     db.execute(delete(WorkerConsent).where(WorkerConsent.worker_id == worker_id))
+    db.execute(delete(WorkerNameHistory).where(WorkerNameHistory.worker_id == worker_id))
     db.delete(worker)
     record_access(db, request, user, "worker.delete", worker_id, commit=False)
     db.commit()
+    media.release(db, stale_tts, unlink_tts=True)
     checkpointed = checkpoint_wal(db)
-    return {"ok": True, "wal_checkpointed": checkpointed, "name_mentions": name_mentions}
+    return {"ok": True, "wal_checkpointed": checkpointed, "name_mentions": name_mentions,
+            "names_scrubbed": True}
 
 
-def _tasks_mentioning(db: Session, employer_id: str, name: str) -> list[dict]:
-    """이 사업장 직무 중 원문·제목·단계 문장에 이름이 그대로 들어 있는 것. 근로자 삭제 뒤 사업주 안내용."""
-    name = (name or "").strip()
-    if len(name) < 2:
-        # 한 글자 이름은 거의 모든 문장에 걸려 목록이 의미가 없다.
-        return []
-    pattern = f"%{name}%"
-    in_steps = select(Step.task_id).where(Step.sentence.like(pattern))
-    tasks = db.scalars(select(Task).where(
-        Task.employer_id == employer_id,
-        (Task.title.like(pattern)) | (Task.raw_input.like(pattern)) | (Task.id.in_(in_steps)),
-    ).order_by(Task.created_at)).all()
-    return [{"task_id": t.id, "title": t.title} for t in tasks]
+def _scrub_worker_names(db: Session, employer_id: str, worker_id: str) -> tuple[list[dict], list[str]]:
+    """이 사업장 직무의 사람이 쓴 칸(title, raw_input, business_type, work_environment, job)과 단계
+    (sentence, symbol_query)에서 그 근로자의 이름을 "근로자"로 바꾼다. 커밋은 호출한 쪽이 한다.
+
+    다른 근로자 이름과 겹치는 자리는 긴 이름을 먼저 맞추므로(NameMatcher) 남은 근로자의 이름은 망가지지 않는다.
+    돌려주는 것: (이름을 지운 직무 목록, 이름이 든 문장이라 떼어 낸 TTS media id들 — 커밋 뒤 media.release)
+    """
+    people = employer_people(db, employer_id)
+    matcher = NameMatcher(people)
+    labels = {i for i, (wid, _) in enumerate(people) if wid == worker_id}
+    if not labels:
+        return [], []
+    changed_tasks: list[Task] = []
+    stale_tts: list[str] = []
+    tasks = db.scalars(select(Task).where(Task.employer_id == employer_id).order_by(Task.created_at)).all()
+    for task in tasks:
+        changed = False
+        for field in ("title", "raw_input", "business_type", "work_environment", "job"):
+            value = getattr(task, field) or ""
+            new = scrub_names(value, matcher, labels)
+            if new != value:
+                setattr(task, field, new)
+                changed = True
+        for step in task.steps:
+            sentence = scrub_names(step.sentence or "", matcher, labels)
+            query = scrub_names(step.symbol_query or "", matcher, labels)
+            if query != (step.symbol_query or ""):
+                step.symbol_query = query
+                changed = True
+            if sentence != (step.sentence or ""):
+                step.sentence = sentence
+                if step.tts_media_id:
+                    stale_tts.append(step.tts_media_id)
+                step.tts_media_id = None
+                changed = True
+        if changed:
+            changed_tasks.append(task)
+    return [{"task_id": t.id, "title": t.title} for t in changed_tasks], stale_tts
 
 
-def _step_search_terms(step: "Step") -> list[str]:
-    """단계의 AAC 검색어. 저장된 symbol_query가 있으면 그걸 쓴다(생성 때와 같은 질의),
-    없으면 문장에서 뽑는다(사업주가 직접 추가했거나 문장을 수정한 경우)."""
-    stored = [t.strip() for t in (step.symbol_query or "").split(",") if t.strip()]
-    if stored:
-        return stored[:4]
-    terms = re.findall(r"[가-힣A-Za-z]+", step.sentence) or [step.sentence[:12]]
+
+# 별칭과 그 뒤에 붙은 조사("근로자 A에게", "근로자 B는")는 그림 검색어로 쓸모가 없다. 낱말로 쪼개면 "근로자"·"A은"
+# 같은 조각이 검색어로 나가므로 먼저 지운다.
+_ALIAS_PIECE_RE = re.compile(r"근로자\s*[A-Z]+[가-힣]*")
+
+
+def _terms_from_masked(masked: str) -> list[str]:
+    """이미 가린 문장에서 검색어를 뽑는다.
+
+    예전에는 문장을 낱말로 쪼갠 뒤 낱말마다 가려서, 띄어 쓴 이름("Kim 민지", "John Smith")의 조각이 등록 이름과
+    맞지 않아 실명 조각이 검색어로 나갔다(검증 지적). 그래서 반드시 문장 전체를 가린 다음에 쪼갠다.
+    """
+    stripped = _ALIAS_PIECE_RE.sub(" ", masked)
+    terms = re.findall(r"[가-힣A-Za-z]+", stripped)
+    if not terms:
+        fallback = stripped.strip()[:12]
+        terms = [fallback] if fallback else []
     return terms[:4]
+
+
+def _drop_alias_pieces(terms) -> list[str]:
+    """검색어 목록에서 별칭과 그 조각("근로자 A", "근로자", "A가")을 뺀다."""
+    out = []
+    for t in terms or []:
+        t = _ALIAS_PIECE_RE.sub(" ", str(t)).strip()
+        if not t or t == "근로자" or re.fullmatch(r"[A-Z]{1,2}[가-힣]*", t):
+            continue
+        out.append(t)
+    return out
+
+
+def _step_search_terms(step: "Step", masker: Pseudonymizer) -> list[str]:
+    """단계의 AAC 검색어(가린 것). 저장된 symbol_query가 있으면 그걸 쓴다(생성 때와 같은 질의),
+    없으면 문장에서 뽑는다(사업주가 직접 추가했거나 문장을 수정한 경우).
+
+    저장된 질의도 쉼표로 합친 채로 가린 뒤 나눈다 — 이름에 쉼표가 낄 일은 없지만, 낱말 단위로 가리면 띄어 쓴
+    이름 조각이 빠져나간다.
+    """
+    if (step.symbol_query or "").strip():
+        stored = _drop_alias_pieces(masker.mask(step.symbol_query).split(","))
+        if stored:
+            return stored[:4]
+    return _terms_from_masked(masker.mask(step.sentence or ""))
 
 
 def _task_context(task: Task, sentence: str, action_type: str) -> dict:
@@ -710,12 +795,14 @@ def _task_context(task: Task, sentence: str, action_type: str) -> dict:
 
 # --- 사업주: 직무 생성(AI 분해 트리거) ---
 def _pick_symbol(
+    masker: Pseudonymizer,
     terms: list[str],
     context: dict | None = None,
 ) -> dict:
-    """작업 단계에 가장 적합한 자체 AAC 이미지를 선택한다."""
+    """작업 단계에 가장 적합한 자체 AAC 이미지를 선택한다. terms·context는 이미 가린 것이어야 한다."""
 
-    symbols = ai_client.map_symbols(
+    symbols = ai_gateway.map_symbols(
+        masker,
         terms[:4],
         context=context or {},
     ).get("symbols", [])
@@ -771,18 +858,30 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
     # 임베딩 API로 보낸다. 응답(제목·문장)은 아래에서 실명으로 되돌려 저장한다 — 근로자 화면과 음성은
     # 사업주가 쓴 그대로여야 한다.
     masker = employer_pseudonymizer(db, user["sub"])
-    raw_masked = masker.mask(payload.raw_input)
+    # 한 번에 가린다(mask_obj) — 모든 칸의 별칭 모양 글을 먼저 훑어야 사업주가 쓴 "근로자 A"와 겹치지 않는 별칭을 고른다.
+    masked = masker.mask_obj({
+        "raw_input": payload.raw_input,
+        "business_type": payload.business_type or "",
+        "work_environment": payload.work_environment or "",
+        "worker_note": _sendable_note(db, target, payload.worker_note),
+    })
+    raw_masked = masked["raw_input"]
     context = {
-        "business_type": masker.mask(payload.business_type or ""),
-        "work_environment": masker.mask(payload.work_environment or ""),
-        "worker_note": masker.mask(_sendable_note(db, target, payload.worker_note)),
+        "business_type": masked["business_type"],
+        "work_environment": masked["work_environment"],
+        "worker_note": masked["worker_note"],
         # _task_context()와 같은 이유로 넣는다 — 업종 미입력 시 직무 추론의 보조 신호.
         "raw_input": raw_masked,
     }
     # 그림 검색에는 메모가 필요 없다. 검색 질의도 임베딩 API로 나갈 수 있으므로 빼고 보낸다.
     symbol_context = {k: v for k, v in context.items() if k != "worker_note"}
     try:
-        decomposed = ai_client.decompose(raw_masked, context)
+        decomposed = ai_gateway.decompose(masker, raw_masked, context)
+    except ai_gateway.PrivacyBlocked:
+        # 가리기가 놓친 실명이 게이트에 걸렸다. 분해에는 규칙 기반 대체가 없으므로 사업주에게 고쳐 달라고 한다.
+        raise HTTPException(status_code=422, detail=(
+            "직무 글에 근로자 이름으로 보이는 글자가 있어 AI로 보내지 않았습니다. "
+            "이름 대신 '근로자'라고 써서 다시 시도해 주세요."))
     except Exception:  # noqa: BLE001 - AI 하네스 장애는 502로 전달한다
         # 예외 원문(내부 호스트명·연결 오류 등)은 사용자 화면에 나가면 안 된다. 로그에만 남긴다.
         logger.exception("직무 분해 호출 실패")
@@ -808,9 +907,12 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
             step.get("symbol_query")
             or [k["term"] for k in step.get("keywords", [])]
         )
-        symbol_terms = symbol_terms[:4] or [masked_sentence[:12]]
+        # LLM이 별칭 조각("근로자", "A가")을 검색어로 돌려주는 경우가 있다. 그림 검색에 쓸모가 없고 저장되면
+        # 나중의 후보 조회에도 그대로 쓰이므로 뺀다.
+        symbol_terms = _drop_alias_pieces(symbol_terms)[:4] or _terms_from_masked(masked_sentence)
 
         sym = _pick_symbol(
+            masker,
             symbol_terms,
             context={
                 **symbol_context,
@@ -931,12 +1033,12 @@ def add_step(task_id: str, payload: StepCreate, db: Session = Depends(get_db),
     task = _owned_task(task_id, user["sub"], db)
     sentence = payload.sentence.strip()
     action_type = payload.action_type or "other"
-    terms = re.findall(r"[가-힣A-Za-z]+", sentence) or [sentence[:12]]
     # 직무 생성 때와 같은 맥락으로 검색해야 나중에 추가한 단계만 다른 그림이 붙지 않는다.
     # 검색어·맥락은 AI 하네스(→ 임베딩 API)로 가므로 근로자 실명을 별칭으로 바꿔 보낸다.
+    # 문장을 먼저 가린 뒤 검색어를 뽑는다(_terms_from_masked 참고).
     masker = employer_pseudonymizer(db, user["sub"])
-    sym = _pick_symbol(masker.mask_obj(terms),
-                       context=masker.mask_obj(_task_context(task, sentence, action_type)))
+    context = masker.mask_obj(_task_context(task, sentence, action_type))
+    sym = _pick_symbol(masker, _terms_from_masked(context["sentence"]), context=context)
     next_order = max((s.order_index for s in task.steps), default=0) + 1
     db.add(Step(
         task_id=task.id, order_index=next_order, sentence=sentence,
@@ -1094,9 +1196,11 @@ def step_symbol_candidates(task_id: str, step_id: str, db: Session = Depends(get
         raise HTTPException(status_code=404, detail="단계를 찾을 수 없습니다.")
 
     masker = employer_pseudonymizer(db, user["sub"])
-    symbols = ai_client.map_symbols(
-        masker.mask_obj(_step_search_terms(step)),
-        context=masker.mask_obj(_task_context(task, step.sentence, step.action_type)),
+    context = masker.mask_obj(_task_context(task, step.sentence, step.action_type))
+    symbols = ai_gateway.map_symbols(
+        masker,
+        _step_search_terms(step, masker),
+        context=context,
     ).get("symbols", [])
     sym = symbols[0] if symbols else {}
     reason = sym.get("reason", "no_candidate")
@@ -1155,6 +1259,11 @@ def publish_task(task_id: str, db: Session = Depends(get_db),
                  user: dict = Depends(require_employer)) -> TaskOut:
     task = _owned_task(task_id, user["sub"], db)
     task.status = "published"
+    # 근로자 삭제 때 이름을 지운 단계는 음성이 비어 있다(delete_worker). 근로자 화면에 나가기 전에 다시 만든다.
+    # 실패하면 None 그대로 두고 근로자 화면이 브라우저 음성으로 읽는다.
+    for step in task.steps:
+        if not step.tts_media_id and (step.sentence or "").strip():
+            step.tts_media_id = _tts_media_id(db, user["sub"], synthesize_tts(step.sentence, user["sub"]))
     db.commit()
     db.refresh(task)
     return _task_out(task)
@@ -1167,15 +1276,14 @@ def search_aac(
     user: dict = Depends(require_employer),
 ) -> AacSearchResult:
 
-    context = {
-        "job": payload.job or ""
-    }
-
-    # 검색어도 AI 하네스(→ 임베딩 API)로 간다. 근로자 이름을 넣어 검색하는 경우를 대비해 별칭으로 바꾼다.
+    # 검색어와 업종(job) 칸 모두 사업주 자유 입력이고 AI 하네스(→ 임베딩 API)로 간다. 예전에는 query만 가려
+    # job 칸에 적은 이름이 그대로 나갔다(검증 지적). 둘을 한 번에 가린다.
     masker = employer_pseudonymizer(db, user["sub"])
-    result = masker.unmask_obj(ai_client.search_aac(
-        masker.mask(payload.query.strip()),
-        context=context,
+    masked = masker.mask_obj({"query": payload.query.strip(), "job": payload.job or ""})
+    result = masker.unmask_obj(ai_gateway.search_aac(
+        masker,
+        masked["query"],
+        context={"job": masked["job"]},
         limit=payload.limit,
     ))
 
@@ -1493,7 +1601,7 @@ def task_coaching(task_id: str, request: Request, worker_id: str | None = None,
         log = logs_by_step.get(s.id)
         steps_payload.append({
             "order": s.order_index,
-            "sentence": masker.mask(s.sentence),
+            "sentence": s.sentence,
             "action_type": s.action_type,
             "completed": log is not None,
             "stuck": bool(log.stuck) if log else False,
@@ -1504,21 +1612,23 @@ def task_coaching(task_id: str, request: Request, worker_id: str | None = None,
     # 업종·환경을 안 넘기면 LLM이 이 직무가 카페인지 조립인지도 모른 채 제안을 짠다
     # (예전엔 빈 dict를 그대로 넘겨 항상 그런 상태였다).
     coaching_context = {
-        "business_type": masker.mask(task.business_type or ""),
-        "work_environment": masker.mask(task.work_environment or ""),
+        "business_type": task.business_type or "",
+        "work_environment": task.work_environment or "",
         "job": task.job or "",
     }
     if target is not None and allow_llm:
         note = _sendable_note(db, target, None)
         if note:
-            coaching_context["worker_note"] = masker.mask(note)
+            coaching_context["worker_note"] = note
+    # 제목·단계 문장·맥락을 한 번에 가린다(별칭이 사업주 글의 "근로자 A"와 겹치지 않게 — mask_obj 참고).
+    masked = masker.mask_obj({"title": task.title, "steps": steps_payload, "context": coaching_context})
     if worker_id:
         record_access(db, request, user, "coaching.view", worker_id)
     else:
         # 집계 코칭은 배정된 근로자 전원의 기록을 쓴다. 대시보드 집계와 같은 이유로 근로자마다 남긴다.
         record_access_for_workers(db, request, user, "coaching.view", included)
-    raw = masker.unmask_obj(ai_client.coaching(masker.mask(task.title), steps_payload,
-                                               coaching_context, allow_llm=allow_llm))
+    raw = masker.unmask_obj(ai_gateway.coaching(masker, masked["title"], masked["steps"],
+                                                masked["context"], allow_llm=allow_llm))
     suggestions = []
     for s in raw.get("suggestions", []):
         suggestions.append(CoachingSuggestionOut(
