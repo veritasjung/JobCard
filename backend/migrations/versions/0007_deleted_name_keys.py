@@ -1,7 +1,7 @@
 """삭제한 근로자 이름 키의 HMAC 묘비 + 이름 확인 필요 플래그 (Phase 0.2 개인정보 보호 보완).
 
-Revision ID: 0006_deleted_name_keys
-Revises: 0005_worker_name_history
+Revision ID: 0007_deleted_name_keys
+Revises: 0006_worker_name_history
 Create Date: 2026-11-07
 
 왜: 근로자를 지울 때 직무 글 속 그 이름을 '근로자'로 바꾸던 방식은 (1) 일반 낱말 이름('유리'·'하나')은 건너뛰어
@@ -11,7 +11,7 @@ Create Date: 2026-11-07
 2. tasks.name_review_pending, steps.name_review_pending, workers.note_review_pending: 글에 삭제된 이름이 남아 사업주가
    고쳐야 하는 행(이름 없는 플래그). 기존 행은 모두 false로 시작한다.
 
-0002~0005와 같이 "이미 돼 있으면 건너뛰기"로 써서, 중간에 멈춘 뒤 다시 돌려도 head에 도달한다.
+0002~0006과 같이 "이미 돼 있으면 건너뛰기"로 써서, 중간에 멈춘 뒤 다시 돌려도 head에 도달한다.
 이 파일은 배포 후 고치지 않는다.
 """
 from __future__ import annotations
@@ -21,8 +21,8 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0006_deleted_name_keys"
-down_revision: Union[str, None] = "0005_worker_name_history"
+revision: str = "0007_deleted_name_keys"
+down_revision: Union[str, None] = "0006_worker_name_history"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
