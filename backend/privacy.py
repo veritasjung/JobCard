@@ -15,8 +15,8 @@ import logging
 import os
 import re
 import unicodedata
-from collections import Counter
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Any
 
 from fastapi import Request
@@ -51,7 +51,7 @@ def policy_version() -> str:
 #   나갔다. 그래서 목록 방식을 버리고, 등록 이름(공백을 뺀 꼴)이 본문 어디에 붙어 있든 부분 문자열로 가린다.
 # - 그 대가로 이름과 글자가 같은 일반 낱말도 가려진다(이름이 '하나'면 "하나씩"이 "근로자 A씩"이 된다). 분해·그림
 #   검색 품질이 조금 나빠지지만, 실명이 나가는 것보다 손해가 훨씬 작다. 사업주 화면에는 name_ambiguous로 알린다.
-# - 비교는 textnorm의 정규화(NFC·보이지 않는 문자 제거·NFKC·casefold·공백 무시)를 거친 글자로 한다.
+# - 비교는 textnorm의 정규화(NFC·보이지 않는 문자·결합 부호·문장부호 제거·NFKC·casefold·공백 무시)를 거친 글자로 한다.
 # - 이 가리기가 놓친 것이 있어도, AI 하네스로 나가기 직전에 ai_gateway가 같은 규칙으로 한 번 더 검사해 막는다.
 
 # 이름으로 보지 않는 값. 기본 이름 "근로자"까지 바꾸면 "근로자 휴게실" 같은 문장이 망가지고 별칭과도 섞인다.
@@ -65,8 +65,9 @@ _COMPOUND_SURNAMES = frozenset({
     "남궁", "황보", "제갈", "사공", "선우", "서문", "독고", "동방", "을지", "어금", "망절", "강전", "소봉", "장곡",
 })
 _HANGUL_ONLY_RE = re.compile(r"^[가-힣]+$")
-# 일반 낱말·수사와 글자가 같은 이름. 예전에는 호칭이 붙었을 때만 가렸지만("하나가 컵을 닦아"가 그대로 나갔다),
-# 이제는 다른 이름과 똑같이 부분 문자열로 가린다. 이 목록은 사업주 화면 경고(WorkerOut.name_ambiguous)에만 쓴다.
+# 일반 낱말·수사와 글자가 같은 이름. 가리기는 다른 이름과 똑같이 부분 문자열로 한다. 이 목록은 (1) 사업주 화면
+# 경고(WorkerOut.name_ambiguous)와 (2) 근로자 삭제 때 자동으로 지우지 않고 사업주 확인으로 돌리는 낱말에 쓴다
+# (자동으로 지우면 "하나씩"이 "근로자씩"으로 영구히 바뀌었다 — 검증 지적).
 COMMON_WORD_NAMES = frozenset({
     "하나", "한나", "보람", "나라", "슬기", "한결", "사랑", "기쁨", "다솜", "하늘", "바다", "누리",
     "가람", "나래", "다운", "마루", "새봄", "여름", "가을", "겨울", "소망", "은혜", "믿음", "소리",
@@ -74,55 +75,177 @@ COMMON_WORD_NAMES = frozenset({
     "우리", "다정", "행복", "희망", "평화", "자유", "정의", "한울", "새벽", "아침", "온유", "가온",
     "나리", "수정", "지혜", "용기", "마음", "한별", "은별", "별", "봄", "샘", "솔", "결", "빛",
     "참", "꽃", "다올", "새롬", "한솔", "푸름", "고운", "예쁨", "든솔", "단아", "현명", "성실",
-    "지원", "정민", "민주", "이정표",
+    "지원", "정민", "민주", "이정표", "유리", "보석", "나무", "가방", "수박", "사과", "공주", "다인",
 })
-# LLM이 별칭을 "근로자A"·"근로자  A"처럼 띄어쓰기만 바꿔 돌려주는 경우까지 되돌린다.
-# 알파벳을 끝까지 한 덩어리로 읽어야 "근로자 AA"를 "근로자 A"로 잘못 되돌리지 않는다.
-# 뒤에 붙은 한 칸 + 라틴/숫자(그룹 2)는 mask()가 경계를 만들려고 넣은 공백일 수 있다(unmask 참고).
-_ALIAS_RE = re.compile(r"근로자\s*([A-Z]+)(?![A-Za-z])( (?=[A-Za-z0-9]))?")
+# 이름 조각을 나눌 때 괄호 안은 이름이 아니라 구별용 설명("김민지(주방)")으로 본다.
+_BRACKETED_RE = re.compile(r"[(\[{（［｛【〔「『<〈《][^)\]}）］｝】〕」』>〉》]*[)\]}）］｝】〕」』>〉》]?")
+
+# 별칭 글자. 서로가 서로의 앞부분이 되지 않게(prefix-free) A..Y, 그다음 ZA..ZY, ZZA … 로 늘린다.
+# 예전에는 A..Z 다음 AA, AB …를 써서 'A'가 'AB'의 앞부분이었다. mask가 "근로자 A B조"로 띄워 보내도 LLM이 공백을
+# 빼고 "근로자 AB조"로 돌려주면 27번째 근로자의 실명으로 되돌아갔다(검증 지적).
+_ALIAS_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXY"
+# 본문의 별칭 모양: "근로자" + 공백? + 라틴 글자 덩어리(전각·소문자 포함) + (한 칸 + 라틴/숫자)?.
+# 덩어리를 끝까지 읽어야 "근로자 AB"를 "근로자 A"로 잘못 읽지 않는다. 뒤의 한 칸은 mask가 넣은 경계 공백일 수 있다.
+# "근로자"와 글자 사이에는 공백 말고도 LLM이 넣곤 하는 이음표("근로자-A", "근로자_A", "근로자·A")를 허용한다 — 이것을
+# 못 읽으면 별칭이 그대로 저장됐다(검증 지적). 사업주가 그렇게 쓴 글도 같은 규칙으로 '사업주 글'로 모은다.
+_ALIAS_SEP = r"(?:\s*[-‐‑‒–—_·－＿]\s*|\s*)"
+_ALIAS_RE = re.compile(rf"근로자{_ALIAS_SEP}([A-Za-zＡ-Ｚａ-ｚ]+)( (?=[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]))?")
 # 본문에 이미 있는 별칭 모양의 글(사업주가 쓴 "근로자 A", 전각 "근로자 Ａ", 소문자 "근로자 a" 포함). NFKC 뒤에 찾는다.
-_WRITTEN_ALIAS_RE = re.compile(r"근로자\s*([A-Za-z]+)(?![A-Za-z])")
+_WRITTEN_ALIAS_RE = re.compile(rf"근로자{_ALIAS_SEP}([A-Za-z]+)(?![A-Za-z])")
 _ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_ASCII_ALNUM_RUN_RE = re.compile(r"[A-Za-z0-9]+")
 # 이름 바로 앞이 "근로자 + 라틴 글자"로 끝나는 꼴(_note_written 참고).
-_SHAPE_BEFORE_NAME_RE = re.compile(r"근로자\s*([A-Za-z]+)$")
+_SHAPE_BEFORE_NAME_RE = re.compile(rf"근로자{_ALIAS_SEP}([A-Za-z]+)$")
 
 
-def _alias(i: int) -> str:
-    # A..Z, 그다음 AA, AB … (스프레드시트 열 이름과 같은 방식). 사업장 근로자가 26명을 넘어도 겹치지 않는다.
-    letters = ""
-    i += 1
-    while i:
-        i, r = divmod(i - 1, 26)
-        letters = chr(ord("A") + r) + letters
-    return f"근로자 {letters}"
+def _alias_code(i: int) -> str:
+    """i번째 별칭 글자(prefix-free). 0 → A, 24 → Y, 25 → ZA, 49 → ZY, 50 → ZZA …"""
+    prefix = ""
+    while i >= len(_ALIAS_LETTERS):
+        prefix += "Z"
+        i -= len(_ALIAS_LETTERS)
+    return prefix + _ALIAS_LETTERS[i]
 
 
 def name_key(name: str) -> str:
-    """비교용 이름 키(정규화 + 공백 제거 + casefold). 가릴 대상이 아니면 빈 문자열."""
+    """비교용 이름 키(정규화 + 공백·문장부호 제거 + casefold). 가릴 대상이 아니면 빈 문자열."""
     key = fold(name or "")
     if not key or key in _GENERIC_NAMES:
         return ""
     return key
 
 
-def given_name_key(key: str) -> str:
-    """3음절 이상 한글 성명에서 성을 뺀 이름 키. 해당이 없으면 빈 문자열."""
+def given_name_keys(key: str) -> list[str]:
+    """3음절 이상 한글 성명에서 성을 뺀 이름 키들(두 글자 이상만). 해당이 없으면 빈 목록.
+
+    첫 두 글자가 복성 목록에 있어도 복성이라고 단정하지 않는다. "황보영"·"선우진"은 복성 황보·선우 + 외자일 수도,
+    성 황·선 + 이름 "보영"·"우진"일 수도 있다(후자가 더 흔하다). 예전에는 늘 복성으로 보고 두 글자를 떼어, 남는
+    이름이 한 글자라 아무것도 더 가리지 않았고 "보영씨가"가 그대로 나갔다(검증 지적). 그래서 두 가지로 모두 나눠
+    본다 — 더 많이 가리는 쪽(fail-closed)이다.
+    """
     if len(key) < 3 or not _HANGUL_ONLY_RE.match(key):
-        return ""
-    # 복성이면 두 글자를 뺀다("남궁민지" → "민지"). 복성 + 외자("남궁민")는 남는 이름이 한 글자라 따로 가리지 않는다.
-    given = key[2:] if key[:2] in _COMPOUND_SURNAMES else key[1:]
-    return given if len(given) >= MIN_NAME_LEN and given not in _GENERIC_NAMES else ""
+        return []
+    out: list[str] = []
+    cands = [key[1:]]
+    if key[:2] in _COMPOUND_SURNAMES:
+        cands.append(key[2:])
+    for given in cands:
+        if len(given) >= MIN_NAME_LEN and given not in _GENERIC_NAMES and given not in out:
+            out.append(given)
+    return out
+
+
+def given_name_key(key: str) -> str:
+    """given_name_keys의 첫 키(옛 호출 호환). 해당이 없으면 빈 문자열."""
+    keys = given_name_keys(key)
+    return keys[0] if keys else ""
+
+
+def _name_tokens(name: str) -> list[str]:
+    """이름을 글자 덩어리로 나눈다: 공백·문장부호·숫자에서 끊고, 한글과 다른 문자(라틴 등)가 바뀌는 곳에서도 끊는다.
+
+    괄호 안은 구별용 설명으로 보고 뺀다(괄호 밖에 글자가 없으면 괄호 안을 쓴다).
+    """
+    clean = clean_display_name(name)
+    outside = _BRACKETED_RE.sub(" ", clean)
+    src = unicodedata.normalize("NFKC", outside if fold(outside) else clean)
+    tokens: list[str] = []
+    cur: list[str] = []
+    cur_hangul = None
+    for ch in src:
+        if not ch.isalpha():
+            if cur:
+                tokens.append("".join(cur))
+            cur, cur_hangul = [], None
+            continue
+        h = "가" <= ch <= "힣"
+        if cur and h != cur_hangul:
+            tokens.append("".join(cur))
+            cur = []
+        cur.append(ch)
+        cur_hangul = h
+    if cur:
+        tokens.append("".join(cur))
+    return tokens[:8]
+
+
+def name_part_keys(name: str) -> list[str]:
+    return list(_name_part_keys(name or ""))
+
+
+@lru_cache(maxsize=4096)
+def _name_part_keys(name: str) -> tuple[str, ...]:
+    """등록 이름 전체 키 말고도 가릴 조각 키들.
+
+    - 이름 덩어리를 이어 붙인 모든 연속 구간(두 글자 이상): "John Smith" → john, smith / "김민지2"·"김민지 B"·
+      "김민지(주방)" → 김민지 / "응우옌 반 안" → 응우옌, 반안, 응우옌반. 예전에는 전체 키만 가려 "John이", "김민지가"
+      (등록 이름이 '김민지2'일 때)가 그대로 나갔다(검증 지적).
+    - 3음절 이상 한글 덩어리는 성을 뺀 이름도 넣는다(김민지 → 민지).
+    전체 키는 빼고 돌려준다.
+    """
+    full = name_key(name)
+    tokens = [fold(t) for t in _name_tokens(name)]
+    tokens = [t for t in tokens if t]
+    keys: list[str] = []
+    candidates = [full] if full else []
+    for i in range(len(tokens)):
+        for j in range(i + 1, len(tokens) + 1):
+            candidates.append("".join(tokens[i:j]))
+    for c in candidates:
+        for k in (c, *given_name_keys(c)):
+            if k and k != full and len(k) >= MIN_NAME_LEN and k not in _GENERIC_NAMES and k not in keys:
+                keys.append(k)
+    # 조사 줄임: 받침 없는 이름 끝 글자에 ㄴ·ㄹ 받침이 붙은 꼴("민지는" → "민진", "민지를" → "민질", "하나를" → "하날").
+    # 이 꼴은 등록 이름과 글자가 달라 가리기·게이트를 함께 빠져나갔다(검증 지적). 같은 글자의 다른 낱말도 가려지지만
+    # ("이나" → "이날") 더 많이 가리는 쪽을 택한다.
+    for k in [full, *keys]:
+        for v in contracted_variants(k):
+            if v != full and v not in keys and v not in _GENERIC_NAMES:
+                keys.append(v)
+    return tuple(keys)
+
+
+_JONG_N, _JONG_L = 4, 8  # 한글 음절의 받침 번호: ㄴ, ㄹ
+
+
+def contracted_variants(key: str) -> list[str]:
+    """두 글자 이상 한글 키의 끝 글자가 받침이 없으면 ㄴ·ㄹ 받침을 붙인 꼴들. 아니면 빈 목록."""
+    if len(key) < MIN_NAME_LEN or not _HANGUL_ONLY_RE.match(key):
+        return []
+    last = ord(key[-1]) - 0xAC00
+    if last % 28:
+        return []
+    return [key[:-1] + chr(0xAC00 + last + j) for j in (_JONG_N, _JONG_L)]
+
+
+def uncontracted(key: str) -> str:
+    """contracted_variants의 반대: 끝 글자의 ㄴ·ㄹ 받침을 뗀 꼴(해당 없으면 key 그대로)."""
+    if not key or not _HANGUL_ONLY_RE.match(key):
+        return key
+    last = ord(key[-1]) - 0xAC00
+    if last % 28 in (_JONG_N, _JONG_L):
+        return key[:-1] + chr(0xAC00 + last - last % 28)
+    return key
 
 
 def is_ambiguous_name(name: str) -> bool:
     """사업주 화면에 경고할 이름인지.
 
-    - 일반 낱말과 같은 이름: 가리면 같은 글자의 낱말까지 가려져 AI 분해가 어색해질 수 있다.
+    - 일반 낱말과 같은 이름(또는 성을 뺀 이름·조각이 일반 낱말): 가리면 같은 글자의 낱말까지 가려져 AI 분해가
+      어색해질 수 있다.
     - 예전에 등록된 한 글자 이름: 단독 낱말일 때만 가릴 수 있어 "민이 컵을"처럼 조사가 붙으면 나간다.
-      두 글자 이상으로 바꾸도록 알린다.
+    - 숫자·괄호·한 글자 꼬리표가 붙은 이름("김민지2", "김민지(주방)", "김민지 B"): 사람들이 부르는 꼴과 등록 이름이
+      달라, 조각("김민지", "민지")까지 가린다는 점과 구별용 꼬리표 대신 메모를 쓰라는 점을 알린다.
     """
     key = fold(name or "")
-    return key in COMMON_WORD_NAMES or 0 < len(key) < MIN_NAME_LEN
+    if key in COMMON_WORD_NAMES or 0 < len(key) < MIN_NAME_LEN:
+        return True
+    if any(k in COMMON_WORD_NAMES for k in name_part_keys(name or "")):
+        return True
+    clean = clean_display_name(name)
+    if re.search(r"[0-9０-９]", clean) or _BRACKETED_RE.search(clean):
+        return True
+    return any(len(t) == 1 for t in _name_tokens(name or "")) and len(_name_tokens(name or "")) > 1
 
 
 class _Person:
@@ -137,18 +260,21 @@ class _Person:
 class NameMatcher:
     """정규화된 본문에서 등록 이름이 나온 자리를 찾는다(가리기·게이트·삭제 시 지우기가 함께 쓴다).
 
-    people: [(worker_id 또는 None, [현재 이름, 옛 이름 …]), …] — 한 사람의 이름들은 같은 label(별칭)로 묶인다.
-    같은 키를 여러 사람이 가지면 먼저 등록된 사람 것으로 본다(별칭이 하나만 쓰이게).
+    people: [(worker_id 또는 None, [현재 이름, 옛 이름 …]), …] — 한 사람의 이름들은 같은 label로 묶인다.
+    같은 키를 여러 사람이 가지면 먼저 등록된 사람 것으로 본다. 전체 이름 키가 조각 키보다 우선한다.
     """
 
     def __init__(self, people: list[tuple[str | None, list[str]]]):
         self.people: list[_Person] = []
-        self.full_keys: dict[str, int] = {}     # 등록·과거 이름 전체(게이트가 보는 키)
-        given_keys: dict[str, int] = {}
+        self.full_keys: dict[str, int] = {}     # 등록·과거 이름 전체
+        part_keys: dict[str, int] = {}          # 성을 뺀 이름·이름 조각
         self.single_keys: dict[str, int] = {}   # 예전에 등록된 한 글자 이름(단독 낱말로만 찾는다)
+        self.names_of: dict[int, list[str]] = {}
+        self._split_cache: dict[frozenset, tuple[NameMatcher, NameMatcher]] = {}
         for worker_id, names in people:
             names = [n for n in names if n is not None]
             label = len(self.people)
+            self.names_of[label] = names
             self.people.append(_Person(label, clean_display_name(names[0]) if names else "", worker_id))
             for name in names:
                 key = name_key(name)
@@ -158,61 +284,78 @@ class NameMatcher:
                     self.single_keys.setdefault(key, label)
                     continue
                 self.full_keys.setdefault(key, label)
-                g = given_name_key(key)
-                if g:
-                    given_keys.setdefault(g, label)
-        # 성을 뺀 이름은 다른 사람의 등록 이름과 같으면 그 사람 것으로 둔다(등록 이름이 우선).
+                for part in name_part_keys(name):
+                    part_keys.setdefault(part, label)
+        # 조각 키는 다른 사람의 등록 이름과 같으면 그 사람 것으로 둔다(등록 이름이 우선).
         self.keys = dict(self.full_keys)
-        for g, label in given_keys.items():
-            self.keys.setdefault(g, label)
+        for k, label in part_keys.items():
+            self.keys.setdefault(k, label)
         # 긴 것부터 맞춰야 "김근로"와 "김근"이 함께 있을 때 짧은 쪽이 긴 이름의 일부를 먼저 먹지 않는다.
         self._re = (re.compile("|".join(re.escape(k) for k in sorted(self.keys, key=len, reverse=True)))
                     if self.keys else None)
 
-    def find(self, clean: str) -> list[tuple[int, int, int]]:
-        """clean(textnorm.clean_text 결과)에서 (시작, 끝, label) 목록. 겹치지 않고 앞에서부터 정렬돼 있다."""
-        spans: list[tuple[int, int, int]] = []
+    def find_keys(self, clean: str) -> list[tuple[int, int, int, str]]:
+        """clean(textnorm.clean_text 결과)에서 (시작, 끝, label, 맞은 키) 목록. 겹치지 않고 앞에서부터 정렬돼 있다."""
+        spans: list[tuple[int, int, int, str]] = []
         if self._re is not None:
             folded, idx = fold_with_map(clean)
             for m in self._re.finditer(folded):
-                spans.append((idx[m.start()], idx[m.end() - 1] + 1, self.keys[m.group(0)]))
+                end = idx[m.end() - 1] + 1
+                # 이름 끝 글자에 붙은 결합 부호("John⃝")는 그 글자의 일부다. 범위에 넣어야 별칭 뒤에 남지 않는다.
+                while end < len(clean) and unicodedata.category(clean[end]) in ("Mn", "Me"):
+                    end += 1
+                spans.append((idx[m.start()], end, self.keys[m.group(0)], m.group(0)))
         if self.single_keys:
             for i, ch in enumerate(clean):
-                label = self.single_keys.get(fold_char(ch))
+                key = fold_char(ch)
+                label = self.single_keys.get(key)
                 if label is None:
                     continue
                 if (i > 0 and is_word_char(clean[i - 1])) or (i + 1 < len(clean) and is_word_char(clean[i + 1])):
                     continue
-                spans.append((i, i + 1, label))
+                spans.append((i, i + 1, label, key))
         spans.sort()
-        merged: list[tuple[int, int, int]] = []
-        for s, e, label in spans:
+        merged: list[tuple[int, int, int, str]] = []
+        for s, e, label, key in spans:
             # 글자 하나가 여러 글자로 펼쳐지는 호환 문자(예: '㈜')에서는 두 범위가 같은 원문 글자를 나눠 가질 수
             # 있다. 겹치면 앞 범위를 늘려 하나로 가린다(fail-closed).
             if merged and s < merged[-1][1]:
-                ps, pe, pl = merged[-1]
-                merged[-1] = (ps, max(pe, e), pl)
+                ps, pe, pl, pk = merged[-1]
+                merged[-1] = (ps, max(pe, e), pl, pk)
             else:
-                merged.append((s, e, label))
+                merged.append((s, e, label, key))
         return merged
 
-    def leaks(self, text: str, blank: re.Pattern | None = None) -> set[int]:
-        """최종 게이트용: text에 등록·과거 이름(전체 키)이나 단독 한 글자 이름이 남아 있으면 그 label들.
+    def split(self, labels: set[int]) -> tuple["NameMatcher", "NameMatcher"]:
+        """(labels 사람들만 담은 matcher, 나머지 사람들만 담은 matcher). 근로자 삭제 때 겹친 이름을 따로 찾는 데 쓴다."""
+        k = frozenset(labels)
+        if k not in self._split_cache:
+            own = [(p.worker_id, self.names_of.get(p.label, [])) for p in self.people if p.label in k]
+            rest = [(p.worker_id, self.names_of.get(p.label, [])) for p in self.people if p.label not in k]
+            self._split_cache[k] = (NameMatcher(own), NameMatcher(rest))
+        return self._split_cache[k]
 
-        blank: 이번 요청에서 만든 별칭을 지울 패턴. 별칭 "근로자 A" 자체가 이름 키를 품는 경우
-        (이름이 '로자'·'근로')에 별칭 때문에 막히지 않게 한다. 지운 자리는 \\x00으로 채워 앞뒤 글자가
-        이어 붙어 새 이름이 생기지 않게 한다.
+    def find(self, clean: str) -> list[tuple[int, int, int]]:
+        return [(s, e, label) for s, e, label, _ in self.find_keys(clean)]
+
+    def leaks(self, text: str, blank: re.Pattern | None = None) -> set[int]:
+        """최종 게이트용: text에 등록·과거 이름, 그 조각(성을 뺀 이름 포함), 단독 한 글자 이름이 남아 있으면 그 label들.
+
+        가리기와 같은 키를 모두 본다 — 예전에는 전체 키만 봐서 조각("John", "민지" — 등록 이름 '김민지2')이 가리기와
+        게이트를 함께 빠져나갔다(검증 지적).
+        blank: 이번 요청에서 만든 별칭. 별칭 "근로자 A" 자체가 이름 키를 품는 경우(이름이 '로자'·'근로')에 별칭
+        때문에 막히지 않게, 별칭 자리에서 글을 끊어 조각마다 따로 본다(앞뒤 글자가 이어 붙어 새 이름이 생기지 않게).
         """
         clean = clean_text(text)
-        if blank is not None:
-            clean = blank.sub("\x00", clean)
+        pieces = blank.split(clean) if blank is not None else [clean]
         found: set[int] = set()
-        if self.full_keys:
-            folded = fold_with_map(clean)[0]
-            found.update(label for key, label in self.full_keys.items() if key in folded)
-        if self.single_keys:
-            found.update(label for s, e, label in self.find(clean)
-                         if e - s == 1 and fold_char(clean[s]) in self.single_keys)
+        for piece in pieces:
+            if self.keys:
+                folded = fold_with_map(piece)[0]
+                found.update(label for key, label in self.keys.items() if key in folded)
+            if self.single_keys:
+                found.update(label for s, e, label, key in self.find_keys(piece)
+                             if e - s == 1 and key in self.single_keys)
         return found
 
 
@@ -226,34 +369,57 @@ def _as_people(names) -> list[tuple[str | None, list[str]]]:
     return people
 
 
+class _AliasInfo:
+    __slots__ = ("label", "occ")
+
+    def __init__(self, label: int):
+        self.label = label
+        # 이 별칭이 가린 자리들(나온 순서): (원문 글자 그대로, mask가 경계 공백을 넣었는지, 그 뒤 라틴/숫자 덩어리)
+        self.occ: list[tuple[str, bool, str]] = []
+
+    def surfaces(self) -> list[str]:
+        return [s for s, _, _ in self.occ]
+
+
 class Pseudonymizer:
     """요청 하나 안에서 실명 ↔ 별칭을 안정적으로 바꾼다.
 
     names: 이름 문자열 목록(한 이름 = 한 사람) 또는 (worker_id, [현재 이름, 옛 이름 …]) 목록.
 
-    - 가리기(mask): 등록 이름·옛 이름(공백을 뺀 꼴)과, 3음절 이상 한글 성명의 성을 뺀 이름을 본문 어디서든 가린다.
-      비교는 정규화한 글자로 한다(NFD·zero-width·전각·대소문자·띄어쓰기 차이를 무시). 결과 글은 NFC로 합치고
-      보이지 않는 문자를 뺀 꼴이다. 한 글자 이름(예전 등록분)은 단독 낱말일 때만 가린다.
-    - 별칭은 처음 가릴 때 등록 순서대로 정한다. 본문에 이미 별칭 모양의 글("근로자 A")이 있으면 그 글자는 건너뛴다
-      — 사업주 글과 별칭이 같으면 되돌릴 때 사업주 글까지 실명으로 바뀌었다(검증 지적). 그래서 한 요청의 여러
-      글을 가릴 때는 mask_obj로 한 번에 넘겨, 모든 글의 별칭 모양을 먼저 훑은 뒤 별칭을 정하게 한다.
-    - 별칭 바로 뒤가 라틴 문자·숫자면 한 칸 띄운다("홍길동B조" → "근로자 A B조"). 붙여 쓰면 "근로자 AB"로
-      읽혀 되돌리지 못하거나 다른 근로자의 실명으로 되돌아갔다(검증 지적).
-    - 되돌리기(unmask)는 이 요청에서 만든 별칭만, 뒤에 라틴 글자가 붙지 않은 경우에만 되돌린다. 사업주가 쓴
-      별칭 모양의 글과 만들지 않은 별칭 모양(LLM이 지어낸 "근로자 C" 등)은 그대로 둔다.
-    - 되돌릴 때는 그 별칭이 가린 원문 글자를 쓴다(띄어쓰기·대소문자 그대로). 한 별칭이 서로 다른 꼴을 가렸으면
-      가장 많이 나온 꼴(같으면 먼저 나온 꼴)을 쓴다.
+    - 가리기(mask): 등록 이름·옛 이름과 그 조각(성을 뺀 이름, 띄어 쓴 이름의 각 부분, 숫자·괄호 꼬리표를 뗀 이름)을
+      본문 어디서든 가린다. 비교는 정규화한 글자로 한다. 결과 글은 NFC로 합치고 보이지 않는 문자를 뺀 꼴이다.
+      한 글자 이름(예전 등록분)은 단독 낱말일 때만 가린다.
+    - 별칭은 (사람, 맞은 키)마다 따로 정한다 — 성명("최유리"), 성을 뺀 이름("유리"), 옛 이름("박민지")은 서로 다른
+      별칭이 된다. 예전에는 한 사람에 별칭 하나를 주고 되돌릴 때 대표 꼴 하나(성명 꼴 우선)로 모든 자리를 바꿔서,
+      "최유리 씨가 유리컵을"이 "최유리 씨가 최유리컵을"로, "민지 씨(이민지)"가 다른 근로자의 성명 "김민지 씨"로
+      저장됐다(검증 지적). 띄어쓰기·대소문자만 다른 꼴("김 민지"/"김민지", "John"/"JOHN")은 같은 키라 한 별칭으로
+      묶어 LLM이 한 사람으로 보게 하되, 되돌릴 때는 자리마다 원래 글자를 쓴다(아래).
+    - 별칭 글자는 처음 쓸 때 정한다. 본문에 이미 있는 별칭 모양의 글("근로자 A")과 같거나 그 앞부분인 글자는
+      건너뛴다. 한 요청의 여러 글을 가릴 때는 mask_obj로 한 번에 넘겨 모든 글의 별칭 모양을 먼저 훑게 한다.
+    - 별칭 바로 뒤가 라틴 문자·숫자면 한 칸 띄운다("홍길동B조" → "근로자 A B조").
+    - 되돌리기(unmask)는 이 요청에서 만든 별칭만 되돌린다(전각·소문자로 바뀌어 돌아와도 같은 별칭으로 본다).
+      사업주가 쓴 별칭 모양의 글과 만들지 않은 별칭 모양은 그대로 둔다.
+      한 별칭이 여러 꼴·여러 경계를 가렸으면: 글 안의 그 별칭 개수가 가린 자리 수와 같으면 나온 순서대로 되돌리고,
+      경계 공백은 뒤따르는 글자로 어느 자리였는지 가린다. 그래도 알 수 없을 때만 가장 많이 나온 꼴을 쓴다.
+      LLM이 경계 공백을 빼 "근로자 AB조"가 되면, 'A'가 실제로 'B…' 앞에 공백을 넣은 별칭일 때만 'A' + "B조"로 읽는다
+      (별칭은 prefix-free라 해석은 하나뿐이다). 그 밖에는 되돌리지 않는다.
     """
 
     def __init__(self, names):
         self.matcher = NameMatcher(_as_people(names))
-        self._aliases: dict[int, str] | None = None
-        self._label_of_alias: dict[str, int] = {}
-        self._produced: set[str] = set()
-        self._written: set[str] = set()
-        self._surfaces: dict[str, Counter] = {}
-        # 별칭 뒤에 라틴/숫자가 올 때 경계용 공백을 넣었는지(True) 원문에 공백이 원래 있었는지(False).
-        self._space_after: dict[str, set[bool]] = {}
+        self._next = 0
+        self._alias_of: dict[tuple[int, str], str] = {}
+        self._info: dict[str, _AliasInfo] = {}   # 별칭 글자("A") → 정보
+        self._written: set[str] = set()          # 본문에 이미 있던 별칭 모양의 글자(대문자)
+        self._name_keys = set(self.matcher.keys) | set(self.matcher.single_keys)
+
+    @property
+    def _produced(self) -> set[str]:
+        return {f"근로자 {code}" for code in self._info}
+
+    def produced_codes(self) -> set[str]:
+        """이번 요청에서 만든 별칭 글자들("A", "B" …). 검색어에서 별칭 조각을 뺄 때 쓴다."""
+        return set(self._info)
 
     # --- 별칭 배정 ---
     def _note_written(self, clean: str, spans: list[tuple[int, int, int]] | None = None) -> None:
@@ -269,28 +435,33 @@ class Pseudonymizer:
         if "근로자" not in nfkc:
             return
         for m in _WRITTEN_ALIAS_RE.finditer(nfkc):
-            self._written.add(f"근로자 {m.group(1).upper()}")
+            self._written.add(m.group(1).upper())
         for s, _, _ in (self.matcher.find(clean) if spans is None else spans):
             m = _SHAPE_BEFORE_NAME_RE.search(unicodedata.normalize("NFKC", clean[max(0, s - 40):s]))
             if m:
-                self._written.add(f"근로자 {m.group(1).upper()}")
+                self._written.add(m.group(1).upper())
 
-    def _ensure_aliases(self) -> dict[int, str]:
-        if self._aliases is None:
-            taken = set(self._written)
+    def _free_code(self) -> str:
+        while True:
+            code = _alias_code(self._next)
+            self._next += 1
+            # 사업주가 쓴 모양과 같거나 그 앞부분이면 쓰지 않는다("근로자 AB"가 있으면 'A'도 쓰지 않는다 — 공백이
+            # 빠진 응답을 해석할 때 사업주 글과 섞이지 않게). 사업주 글이 별칭의 앞부분인 경우("근로자 Z"와 별칭
+            # 'ZA')는 글자 덩어리가 달라 섞이지 않으므로 막지 않는다(막으면 'Z…' 별칭을 영영 못 쓴다).
+            if any(w.startswith(code) for w in self._written):
+                continue
             # 별칭이 어떤 등록 이름과 글자가 같으면(근로자 이름이 "근로자 B") 게이트가 별칭을 실명으로 볼 수 있다.
-            name_keys = set(self.matcher.keys) | set(self.matcher.single_keys)
-            self._aliases = {}
-            i = 0
-            for person in self.matcher.people:
-                while True:
-                    alias = _alias(i)
-                    i += 1
-                    if alias not in taken and fold(alias) not in name_keys:
-                        break
-                self._aliases[person.label] = alias
-                self._label_of_alias[alias] = person.label
-        return self._aliases
+            if fold(f"근로자 {code}") in self._name_keys:
+                continue
+            return code
+
+    def _alias_for(self, label: int, key: str) -> str:
+        code = self._alias_of.get((label, key))
+        if code is None:
+            code = self._free_code()
+            self._alias_of[(label, key)] = code
+            self._info[code] = _AliasInfo(label)
+        return code
 
     # --- 가리기 ---
     def mask(self, text: str) -> str:
@@ -301,23 +472,26 @@ class Pseudonymizer:
         self._note_written(clean, spans)
         if not spans:
             return clean
-        aliases = self._ensure_aliases()
+        starts = {s for s, _, _ in spans}
         out: list[str] = []
         pos = 0
-        for s, e, label in spans:
-            alias = aliases[label]
-            out.append(clean[pos:s])
-            out.append(alias)
-            self._produced.add(alias)
-            self._surfaces.setdefault(alias, Counter())[clean[s:e]] += 1
+        for i, (s, e, label) in enumerate(spans):
+            surface = clean[s:e]
+            # 뒤따르는 덩어리는 다음 이름 자리 앞에서 끊는다. 가린 뒤 글에서는 그 자리가 "근로자 …"가 되므로,
+            # 원문 글자로 덩어리를 읽으면("xLeo") 되돌릴 때 본 덩어리("x")와 달라 경계 공백을 못 가렸다.
+            limit = min(e + 40, spans[i + 1][0]) if i + 1 < len(spans) else e + 40
+            code = self._alias_for(label, fold(surface))
             nxt = unicodedata.normalize("NFKC", clean[e])[:1] if e < len(clean) else ""
-            if nxt and any(s2 == e for s2, _, _ in spans):
-                pass  # 바로 뒤도 이름이라 별칭("근로자 …")이 이어 붙는다. 경계 공백이 필요 없다.
-            elif nxt and _ASCII_ALNUM_RE.match(nxt):
+            # 바로 뒤도 이름이면 별칭("근로자 …")이 이어 붙으므로 경계 공백이 필요 없다.
+            boundary = bool(nxt) and e not in starts and bool(_ASCII_ALNUM_RE.match(nxt))
+            # 뒤따르는 라틴/숫자 덩어리(경계 공백을 넣은 경우는 바로 뒤, 원래 공백이 있던 경우는 그 공백 뒤).
+            tail = unicodedata.normalize("NFKC", clean[e:limit])
+            run = _ASCII_ALNUM_RUN_RE.match(tail if boundary else tail[1:] if tail[:1] == " " else "")
+            self._info[code].occ.append((surface, boundary, run.group(0).upper() if run else ""))
+            out.append(clean[pos:s])
+            out.append(f"근로자 {code}")
+            if boundary:
                 out.append(" ")
-                self._space_after.setdefault(alias, set()).add(True)
-            elif nxt == " " and e + 1 < len(clean) and _ASCII_ALNUM_RE.match(clean[e + 1]):
-                self._space_after.setdefault(alias, set()).add(False)
             pos = e
         out.append(clean[pos:])
         return "".join(out)
@@ -328,38 +502,117 @@ class Pseudonymizer:
         return _walk(obj, self.mask)
 
     # --- 되돌리기 ---
-    def _surface(self, alias: str) -> str:
-        counts = self._surfaces.get(alias)
-        if not counts:
-            return self.matcher.people[self._label_of_alias[alias]].display
-        # 한 별칭이 성명("도해진")과 성을 뺀 이름("해진")을 함께 가렸으면, 어느 자리가 어느 꼴이었는지 알 수 없다.
-        # 성명 꼴(등록·옛 이름과 같은 키)을 우선해 되돌린다 — 사업주가 성명으로 쓴 자리가 이름만 남는 것보다
-        # 이름만 쓴 자리가 성명이 되는 편이 덜 어색하다. 그 안에서는 많이 나온 꼴, 같으면 먼저 나온 꼴.
-        full = Counter({k: v for k, v in counts.items() if fold(k) in self.matcher.full_keys})
-        return (full or counts).most_common(1)[0][0]
+    def _restorable(self, code: str) -> bool:
+        if code not in self._info:
+            return False
+        if code in self._written:
+            # 별칭을 정한 뒤에 같은 모양의 사업주 글이 들어온 경우(mask_obj로 한 번에 넘기지 않은 경로).
+            # 어느 쪽인지 알 수 없으니 실명으로 되돌리지 않는다 — 사업주 글이 근로자 실명으로 바뀌는 것보다 낫다.
+            logger.warning("별칭이 사업주가 쓴 글과 겹쳐 되돌리지 않았습니다(별칭 %s).", code)
+            return False
+        return True
 
-    def unmask(self, text: str) -> str:
-        if not text or "근로자" not in text:
+    def _resolve(self, m: re.Match) -> tuple[str | None, str]:
+        """별칭 모양 m이 가리키는 (별칭 글자, 그 뒤에 붙어 있던 나머지 라틴 글자). 되돌릴 대상이 아니면 (None, "")."""
+        raw = unicodedata.normalize("NFKC", m.group(1))
+        letters = raw.upper()
+        if letters in self._written:
+            return None, ""
+        if letters in self._info:
+            return (letters, "") if self._restorable(letters) else (None, "")
+        # LLM이 경계 공백을 빼서 별칭과 뒤 글자가 붙은 경우("근로자 A B조" → "근로자 AB조").
+        # 별칭은 prefix-free라 앞부분이 될 수 있는 별칭은 하나뿐이다. 붙은 나머지가 실제로 그 별칭 자리 뒤에 오던
+        # 라틴/숫자 덩어리로 시작할 때만 되돌린다. 그 자리에 원래 공백이 있었으면("마영주 QR"을 LLM이 "근로자 BQR"로
+        # 붙임) 공백을 되살린다. 그 밖에는 다른 낱말로 보고 그대로 둔다(만든 별칭이 아닐 수 있다).
+        for code, info in self._info.items():
+            if letters.startswith(code) and letters != code:
+                rest = letters[len(code):]
+                if not self._restorable(code):
+                    break
+                if any(b and f.startswith(rest) for _, b, f in info.occ):
+                    return code, raw[len(code):]
+                if any(not b and f.startswith(rest) for _, b, f in info.occ):
+                    return code, " " + raw[len(code):]
+                break
+        return None, ""
+
+    def _codes_in(self, text: str) -> list[str]:
+        if not text or not self._info or "근로자" not in text:
+            return []
+        return [c for c, _ in (self._resolve(m) for m in _ALIAS_RE.finditer(text)) if c]
+
+    def unmask(self, text: str, _shared: tuple[dict, dict] | None = None) -> str:
+        """_shared: unmask_obj가 넘기는 (글 전체의 별칭 개수, 지금까지 지난 개수). 여러 칸을 한 번에 가렸으면
+        별칭 자리 순서도 칸을 이어서 세야 "나온 순서대로" 되돌릴 수 있다(칸마다 세면 경계 공백이 남았다)."""
+        if not text or not self._info or "근로자" not in text:
             return text
-
-        def _restore(m: re.Match) -> str:
-            alias = f"근로자 {m.group(1)}"
-            if alias not in self._produced:
-                return m.group(0)
-            if alias in self._written:
-                # 별칭을 정한 뒤에 같은 모양의 사업주 글이 들어온 경우(mask_obj로 한 번에 넘기지 않은 경로).
-                # 어느 쪽인지 알 수 없으니 실명으로 되돌리지 않는다 — 사업주 글이 근로자 실명으로 바뀌는 것보다 낫다.
-                logger.warning("별칭이 사업주가 쓴 글과 겹쳐 되돌리지 않았습니다(별칭 %s).", alias)
-                return m.group(0)
+        matches = list(_ALIAS_RE.finditer(text))
+        if not matches:
+            return text
+        resolved = [self._resolve(m) for m in matches]
+        if _shared is not None:
+            counts, seen = _shared
+        else:
+            counts: dict[str, int] = {}
+            for code, _ in resolved:
+                if code:
+                    counts[code] = counts.get(code, 0) + 1
+            seen: dict[str, int] = {}
+        out: list[str] = []
+        pos = 0
+        for m, (code, rest) in zip(matches, resolved):
+            out.append(text[pos:m.start()])
+            pos = m.end()
+            if code is None:
+                out.append(m.group(0))
+                continue
+            info = self._info[code]
+            j = seen.get(code, 0)
+            seen[code] = j + 1
+            in_order = counts[code] == len(info.occ)
+            surfaces = info.surfaces()
+            if len(set(surfaces)) == 1:
+                surface = surfaces[0]
+            elif in_order:
+                surface = info.occ[j][0]
+            else:
+                tally: dict[str, int] = {}
+                for s in surfaces:
+                    tally[s] = tally.get(s, 0) + 1
+                surface = max(tally, key=lambda s: (tally[s], -surfaces.index(s)))
             space = m.group(2) or ""
-            if space and self._space_after.get(alias) == {True}:
-                space = ""  # mask()가 경계를 만들려고 넣은 공백이다
-            return self._surface(alias) + space
-
-        return _ALIAS_RE.sub(_restore, text)
+            if rest:
+                out.append(surface + rest + space)
+                continue
+            if space:
+                bounds = {b for _, b, _ in info.occ}
+                if bounds == {True}:
+                    space = ""  # mask()가 경계를 만들려고 넣은 공백이다
+                elif True in bounds:
+                    # 넣은 공백과 원래 있던 공백이 섞였다. 뒤따르는 글자로 어느 자리였는지 가린다.
+                    run = _ASCII_ALNUM_RUN_RE.match(unicodedata.normalize("NFKC", text[m.end():m.end() + 40]))
+                    run_s = run.group(0).upper() if run else ""
+                    ins = {f for _, b, f in info.occ if b}
+                    orig = {f for _, b, f in info.occ if not b}
+                    if run_s in ins and run_s not in orig:
+                        space = ""
+                    elif not (run_s in orig and run_s not in ins) and in_order and info.occ[j][1]:
+                        space = ""
+            out.append(surface + space)
+        out.append(text[pos:])
+        return "".join(out)
 
     def unmask_obj(self, obj: Any) -> Any:
-        return _walk(obj, self.unmask)
+        counts: dict[str, int] = {}
+
+        def _count(t: str) -> str:
+            for c in self._codes_in(t):
+                counts[c] = counts.get(c, 0) + 1
+            return t
+
+        _walk(obj, _count)
+        seen: dict[str, int] = {}
+        return _walk(obj, lambda t: self.unmask(t, (counts, seen)))
 
     # --- 최종 게이트 ---
     def leaked_workers(self, obj: Any) -> list[str | None] | None:
@@ -368,9 +621,9 @@ class Pseudonymizer:
         ai_gateway가 AI 하네스로 보내기 직전에 부른다. 로그에는 id만 남기고 이름은 남기지 않는다.
         """
         blank = None
-        if self._produced:
-            letters = "|".join(sorted((a.split(" ", 1)[1] for a in self._produced), key=len, reverse=True))
-            blank = re.compile(rf"근로자\s*(?:{letters})(?![A-Za-z])")
+        if self._info:
+            codes = "|".join(sorted(self._info, key=len, reverse=True))
+            blank = re.compile(rf"근로자\s*(?:{codes})(?![A-Za-z])")
         found: set[int] = set()
 
         def _check(s: str) -> str:
@@ -393,25 +646,80 @@ def _walk(obj: Any, fn) -> Any:
     return obj
 
 
-def scrub_names(text: str, matcher: NameMatcher, labels: set[int], replacement: str = "근로자") -> str:
-    """text에서 labels에 속한 사람의 이름(정규화 변형·성을 뺀 이름 포함)을 replacement로 바꾼다.
+def scrub_names_detail(text: str, matcher: NameMatcher, labels: set[int],
+                       replacement: str = "근로자") -> tuple[str, bool]:
+    """text에서 labels에 속한 사람(삭제할 근로자)의 이름을 replacement로 바꾼다. (새 글, 확인 필요 여부)
 
-    근로자 삭제 때 사업주 직무 텍스트에서 그 근로자 이름을 지우는 데 쓴다. 남은 다른 근로자의 이름과 겹치는
-    자리는 matcher가 긴 이름을 먼저 맞추므로 그 근로자의 이름은 망가지지 않는다. 바꿀 것이 없으면 원문 그대로.
+    근로자 삭제 때 사업주 직무 텍스트에서 그 근로자 이름을 지우는 데 쓴다.
+    - 삭제할 사람의 이름만 담은 matcher로 따로 찾는다. 예전에는 전원 matcher의 왼쪽부터·긴 것부터 맞춘 결과만 써서,
+      남은 근로자 이름이 앞에서 겹치면("수민지"에서 남은 '수민'이 먼저 잡힘) 삭제된 '민지'가 지워지지 않았다(검증 지적).
+    - 남은 근로자의 등록 이름(전체 키) 안에 통째로 들어 있는 자리("김민지" 속 '민지')는 그 사람의 이름이므로 둔다.
+      일부만 겹치면("민지수"에서 남은 '지수'와 '민지'가 겹침) 겹친 범위 전체를 지운다(fail-closed).
+    - 일반 낱말과 글자가 같은 키(COMMON_WORD_NAMES: '하나', '수정' …, 그 줄임꼴 '하날' 포함)는 낱말 경계에서 시작하고
+      호칭이 붙은 자리("하나 씨", "하나야")만 바꾸고, 나머지는 바꾸지 않고 확인 필요로 알린다. 자동으로 바꾸면
+      "컵을 하나씩"·"보람찬 하루"·"이하나 고객"이 되돌릴 수 없게 망가졌다(검증 지적). 가리기(요청마다 일시적)와 달리
+      이 치환은 DB에 저장되기 때문이다.
+    바꿀 것이 없으면 원문 그대로 돌려준다.
     """
     if not text:
-        return text
+        return text, False
     clean = clean_text(text)
-    spans = [sp for sp in matcher.find(clean) if sp[2] in labels]
-    if not spans:
-        return text
+    own, rest = matcher.split(labels)
+    keep = [(s, e, key) for s, e, _, key in rest.find_keys(clean)]
+    edits: list[tuple[int, int]] = []
+    review = False
+    for s, e, _, key in own.find_keys(clean):
+        if any(ks <= s and e <= ke and (key2 in rest.full_keys or (ks, ke) != (s, e))
+               for ks, ke, key2 in keep):
+            continue
+        if _common_like(key) and not _addressed_as_person(clean, s, e):
+            review = True
+            continue
+        for ks, ke, _ in keep:
+            if ks < e and s < ke:
+                s, e = min(s, ks), max(e, ke)
+        edits.append((s, e))
+    if not edits:
+        return text, review
+    edits.sort()
+    merged: list[list[int]] = []
+    for s, e in edits:
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
     out, pos = [], 0
-    for s, e, _ in spans:
+    for s, e in merged:
         out.append(clean[pos:s])
         out.append(replacement)
         pos = e
     out.append(clean[pos:])
-    return "".join(out)
+    return "".join(out), review
+
+
+# 일반 낱말과 같은 이름이 '사람을 부른 자리'로 확실한 꼴: 앞이 글자가 아니고 뒤에 호칭이 온다("하나 씨", "하나야").
+_PERSON_TITLE_RE = re.compile(r"\s?(?:씨|님|선생님|쌤|언니|오빠|누나|형|야(?![가-힣])|아(?![가-힣]))")
+
+
+# 일반 낱말 + 호칭 꼴이지만 그 자체로 흔한 낱말("하나님")은 사람을 부른 자리로 보지 않는다.
+_TITLED_COMMON_WORDS = ("하나님",)
+
+
+def _common_like(key: str) -> bool:
+    return key in COMMON_WORD_NAMES or uncontracted(key) in COMMON_WORD_NAMES
+
+
+def _addressed_as_person(clean: str, s: int, e: int) -> bool:
+    """clean[s:e]의 이름이 낱말 경계에서 시작하고 호칭이 뒤따르는지(삭제 시 일반 낱말 이름을 지워도 되는 자리)."""
+    if s > 0 and is_word_char(clean[s - 1]):
+        return False
+    if any(clean.startswith(w, s) for w in _TITLED_COMMON_WORDS):
+        return False
+    return bool(_PERSON_TITLE_RE.match(clean, e))
+
+
+def scrub_names(text: str, matcher: NameMatcher, labels: set[int], replacement: str = "근로자") -> str:
+    return scrub_names_detail(text, matcher, labels, replacement)[0]
 
 
 def employer_people(db: Session, employer_id: str) -> list[tuple[str | None, list[str]]]:

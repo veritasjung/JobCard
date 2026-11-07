@@ -196,7 +196,9 @@ export interface DeleteWorkerResult {
   ok: boolean;
   /** false면 다른 화면이 DB를 읽는 중이라 디스크(WAL) 정리를 끝내지 못했다. 다음 정리 작업이 다시 한다. */
   wal_checkpointed?: boolean;
-  name_mentions?: { task_id: string; title: string }[];
+  // needs_review: 이름이 일반 낱말과 같아(예: '하나') 자동으로 바꾸지 않은 자리가 있는 직무 — 사업주가 직접 고친다.
+  // 직무 항목은 task_id·title, 다른 근로자 메모 항목은 worker_id·field('note')를 가진다.
+  name_mentions?: { task_id?: string; title?: string; worker_id?: string; field?: "note"; needs_review?: boolean }[];
 }
 
 export type ConsentType = "personal_info" | "ai_processing";

@@ -218,12 +218,26 @@ export default function WorkersPage() {
     try {
       const result = await api.deleteWorker(id);
       setWorkers((prev) => prev.filter((w) => w.id !== id));
-      // 서버가 직무 글에서 이 근로자의 이름을 '근로자'로 바꿨다(name_mentions = 바꾼 직무). 문장을 확인하게 알린다.
+      // 서버가 직무 글·다른 근로자 메모에서 이 근로자의 이름을 '근로자'로 바꿨다(name_mentions). 확인하게 알린다.
       const mentions = result.name_mentions ?? [];
+      const taskMentions = mentions.filter((m) => m.task_id);
+      const noteMentions = mentions.filter((m) => m.worker_id);
       let message = `근로자 '${displayName}'을(를) 삭제했습니다.`;
-      if (mentions.length > 0) {
-        const titles = mentions.map((m) => `'${m.title}'`).join(", ");
-        message += ` 직무 ${mentions.length}개에서 이름을 '근로자'로 바꿨어요: ${titles}. 문장이 자연스러운지 확인해 주세요.`;
+      if (taskMentions.length > 0) {
+        const titles = taskMentions.map((m) => `'${m.title}'`).join(", ");
+        message += ` 이름이 적힌 직무를 확인해 주세요(이름은 '근로자'로 바꿨어요): ${titles}.`;
+      }
+      if (noteMentions.length > 0) {
+        const names = noteMentions
+          .map((m) => workers.find((w) => w.id === m.worker_id)?.display_name)
+          .filter(Boolean)
+          .map((n) => `'${n}'`)
+          .join(", ");
+        message += ` 다른 근로자 메모에 적힌 이름도 바꿨어요${names ? `: ${names}` : ""}.`;
+      }
+      const review = mentions.filter((m) => m.needs_review);
+      if (review.length > 0) {
+        message += " 이름이 일반 낱말과 같아(예: '하나') 그대로 둔 자리가 있어요. 이름이면 직접 고쳐 주세요.";
       }
       if (result.wal_checkpointed === false) {
         message += " 다른 화면이 데이터를 읽는 중이라 디스크 정리는 다음 정리 작업 때 끝나요.";

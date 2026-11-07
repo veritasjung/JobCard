@@ -138,14 +138,15 @@ def test_decompose_payload_has_alias_not_real_name_and_response_is_restored(clie
     # 메모는 근로자 지정 + 허용 + 동의 없이는 나가지 않는다.
     assert "소리에 민감함" not in sent
 
-    # 스냅샷: AI 하네스로 간 분해 요청 전체. 별칭은 사업장 근로자 등록 순서(홍길동=A, 김영희=B)다.
+    # 스냅샷: AI 하네스로 간 분해 요청 전체. (5차 검증 뒤 방침 변경) 별칭은 이름 꼴마다 따로, 글에 처음 나온
+    # 순서대로 정한다(김영희=A, 홍길동=B) — 사람마다 별칭 하나를 미리 주던 방식은 되돌릴 때 꼴이 섞였다.
     assert capture.calls[0] == ("decompose", {
-        "raw_input": "근로자 B 씨는 상자를 옮기세요. 근로자 A 씨는 수량을 세세요.",
+        "raw_input": "근로자 A 씨는 상자를 옮기세요. 근로자 B 씨는 수량을 세세요.",
         "context": {
             "business_type": "물류",
             "work_environment": "",
             "worker_note": "",
-            "raw_input": "근로자 B 씨는 상자를 옮기세요. 근로자 A 씨는 수량을 세세요.",
+            "raw_input": "근로자 A 씨는 상자를 옮기세요. 근로자 B 씨는 수량을 세세요.",
         },
     })
 
@@ -768,10 +769,12 @@ def test_unmask_keeps_ordinary_uppercase_words():
     # 만든 별칭은 되돌린다. (4차 검증 뒤 방침 변경) 만들지 않은 별칭 모양("근로자 C")은 그대로 둔다.
     assert p.mask("홍길동") == "근로자 A"
     assert p.unmask("근로자 A와 근로자 C") == "홍길동와 근로자 C"
-    # 두 글자 별칭은 실제로 만든 것만 되돌린다.
+    # 두 글자 별칭은 실제로 만든 것만 되돌린다. (5차 검증 뒤 방침 변경) 별칭은 prefix-free(A..Y, ZA..ZY …)이고
+    # 글에 나온 순서대로 정한다.
     many = Pseudonymizer([f"근로자이름{i:02d}" for i in range(28)])
-    assert many.mask("근로자이름27 님") == "근로자 AB 님"
-    assert many.unmask("근로자 AB 님") == "근로자이름27 님"
+    masked = many.mask(" ".join(f"근로자이름{i:02d}" for i in range(28)) + " 님")
+    assert masked.endswith("근로자 ZC 님")
+    assert many.unmask("근로자 ZC 님") == "근로자이름27 님"
     assert many.unmask("근로자 ZZ 님") == "근로자 ZZ 님"
 
 

@@ -62,7 +62,7 @@ from privacy import (
     employer_people,
     employer_pseudonymizer,
     name_key,
-    scrub_names,
+    scrub_names_detail,
     has_active_consent,
     is_ambiguous_name,
     policy_version,
@@ -659,7 +659,10 @@ def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db
     바뀐 단계의 음성(mp3)에도 이름이 들어 있으므로 그 단계의 TTS 소유 레코드를 떼고, 다른 레코드가 같은 파일을
     가리키지 않으면 파일도 바로 지운다(발행할 때 다시 만든다). 보통의 TTS 정리처럼 gc 유예시간을 기다리면
     삭제된 근로자 이름이 든 음성이 그동안 디스크·백업에 남는다.
-    name_mentions는 이렇게 이름을 지운 직무 목록이다(사업주가 문장을 확인하게).
+    name_mentions는 이렇게 이름을 지운 직무 목록이다(사업주가 문장을 확인하게). 이름이 일반 낱말과 같아
+    ("하나", "수정") 자동으로 바꾸지 않은 자리가 있는 직무는 needs_review=true로 알린다 — 자동으로 바꾸면
+    "하나씩"이 "근로자씩"으로 되돌릴 수 없게 망가졌다(검증 지적). 그 글자는 사업주가 직접 고친다.
+    다른 근로자의 메모에 든 이름도 지우고 name_mentions에 {worker_id, field: "note"}로 알린다.
     WAL 체크포인트가 다른 연결의 읽기 때문에 끝나지 않으면 wal_checkpointed=false로 알린다(purge가 다시 한다).
     """
     worker = _owned_worker(worker_id, user["sub"], db)
@@ -685,28 +688,34 @@ def _scrub_worker_names(db: Session, employer_id: str, worker_id: str) -> tuple[
     """이 사업장 직무의 사람이 쓴 칸(title, raw_input, business_type, work_environment, job)과 단계
     (sentence, symbol_query)에서 그 근로자의 이름을 "근로자"로 바꾼다. 커밋은 호출한 쪽이 한다.
 
-    다른 근로자 이름과 겹치는 자리는 긴 이름을 먼저 맞추므로(NameMatcher) 남은 근로자의 이름은 망가지지 않는다.
-    돌려주는 것: (이름을 지운 직무 목록, 이름이 든 문장이라 떼어 낸 TTS media id들 — 커밋 뒤 media.release)
+    삭제할 근로자의 이름만 따로 찾는다(privacy.scrub_names_detail) — 남은 근로자의 등록 이름 안에 통째로 든 자리는
+    두고, 일부만 겹친 자리는 겹친 범위 전체를 지운다. 일반 낱말과 같은 이름은 자동으로 바꾸지 않고 확인 필요로 돌린다.
+    남은 근로자의 메모(note)도 같은 규칙으로 지운다.
+    돌려주는 것: (이름을 지웠거나 확인이 필요한 직무·메모 목록, 이름이 든 문장이라 떼어 낸 TTS media id들 — 커밋 뒤 media.release)
+    직무 항목은 {task_id, title, needs_review}, 메모 항목은 {worker_id, field: "note", needs_review}다.
     """
     people = employer_people(db, employer_id)
     matcher = NameMatcher(people)
     labels = {i for i, (wid, _) in enumerate(people) if wid == worker_id}
     if not labels:
         return [], []
-    changed_tasks: list[Task] = []
+    changed_tasks: list[tuple[Task, bool]] = []
     stale_tts: list[str] = []
     tasks = db.scalars(select(Task).where(Task.employer_id == employer_id).order_by(Task.created_at)).all()
     for task in tasks:
         changed = False
+        needs_review = False
         for field in ("title", "raw_input", "business_type", "work_environment", "job"):
             value = getattr(task, field) or ""
-            new = scrub_names(value, matcher, labels)
+            new, review = scrub_names_detail(value, matcher, labels)
+            needs_review = needs_review or review
             if new != value:
                 setattr(task, field, new)
                 changed = True
         for step in task.steps:
-            sentence = scrub_names(step.sentence or "", matcher, labels)
-            query = scrub_names(step.symbol_query or "", matcher, labels)
+            sentence, review1 = scrub_names_detail(step.sentence or "", matcher, labels)
+            query, review2 = scrub_names_detail(step.symbol_query or "", matcher, labels)
+            needs_review = needs_review or review1 or review2
             if query != (step.symbol_query or ""):
                 step.symbol_query = query
                 changed = True
@@ -716,9 +725,22 @@ def _scrub_worker_names(db: Session, employer_id: str, worker_id: str) -> tuple[
                     stale_tts.append(step.tts_media_id)
                 step.tts_media_id = None
                 changed = True
-        if changed:
-            changed_tasks.append(task)
-    return [{"task_id": t.id, "title": t.title} for t in changed_tasks], stale_tts
+        if changed or needs_review:
+            changed_tasks.append((task, needs_review))
+    mentions = [{"task_id": t.id, "title": t.title, "needs_review": review} for t, review in changed_tasks]
+    # 같은 사업장 다른 근로자의 메모(Worker.note)도 지운다. 메모에는 "김민지와 같이 일하면 안정됨"처럼 동료 이름이
+    # 들어가기 쉽고, 삭제 뒤에는 그 이름이 가리기·게이트 명단에서 빠지므로 코칭·직무 생성의 worker_note로 실명이
+    # 그대로 나갔다(검증 지적: 삭제 후 fail-open). 메모를 바꾼 근로자는 worker_id로 알린다(이름은 응답에 넣지 않는다).
+    others = db.scalars(select(Worker).where(Worker.employer_id == employer_id, Worker.id != worker_id)
+                        .order_by(Worker.created_at, Worker.id)).all()
+    for other in others:
+        note = other.note or ""
+        new, review = scrub_names_detail(note, matcher, labels)
+        if new != note:
+            other.note = new
+        if new != note or review:
+            mentions.append({"worker_id": other.id, "field": "note", "needs_review": review})
+    return mentions, stale_tts
 
 
 
@@ -741,12 +763,18 @@ def _terms_from_masked(masked: str) -> list[str]:
     return terms[:4]
 
 
-def _drop_alias_pieces(terms) -> list[str]:
-    """검색어 목록에서 별칭과 그 조각("근로자 A", "근로자", "A가")을 뺀다."""
+def _drop_alias_pieces(terms, masker: Pseudonymizer) -> list[str]:
+    """검색어 목록에서 별칭과 그 조각("근로자 A", "근로자", "A가")을 뺀다.
+
+    라틴 글자 조각은 이번 요청에서 만든 별칭 글자(+ 조사 몇 글자)일 때만 뺀다. 예전에는 대문자 1~2자로 시작하는
+    낱말을 모두 빼서 "TV", "PC", "CD플레이어" 같은 정상 검색어까지 사라졌다(검증 지적).
+    """
+    codes = sorted(masker.produced_codes(), key=len, reverse=True)
+    piece = re.compile(rf"(?:{'|'.join(map(re.escape, codes))})[가-힣]{{0,3}}") if codes else None
     out = []
     for t in terms or []:
         t = _ALIAS_PIECE_RE.sub(" ", str(t)).strip()
-        if not t or t == "근로자" or re.fullmatch(r"[A-Z]{1,2}[가-힣]*", t):
+        if not t or t == "근로자" or (piece is not None and piece.fullmatch(t)):
             continue
         out.append(t)
     return out
@@ -760,7 +788,7 @@ def _step_search_terms(step: "Step", masker: Pseudonymizer) -> list[str]:
     이름 조각이 빠져나간다.
     """
     if (step.symbol_query or "").strip():
-        stored = _drop_alias_pieces(masker.mask(step.symbol_query).split(","))
+        stored = _drop_alias_pieces(masker.mask(step.symbol_query).split(","), masker)
         if stored:
             return stored[:4]
     return _terms_from_masked(masker.mask(step.sentence or ""))
@@ -888,7 +916,10 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
         raise HTTPException(status_code=502,
                             detail="직무를 단계로 나누지 못했습니다. 잠시 뒤 다시 시도해 주세요.")
 
-    job = str(decomposed.get("job") or "").strip()
+    # LLM이 돌려준 직무명은 별칭이 든 글이다. 그림 검색 힌트(AI로 감)에는 그대로 쓰고, 저장은 실명으로 되돌려 한다 —
+    # 별칭째 저장하면 다음 요청에서 사업주가 쓴 별칭 모양 글로 보여 별칭 배정이 밀리고 뜻도 없어졌다(검증 지적).
+    job_masked = str(decomposed.get("job") or "").strip()
+    job = masker.unmask(job_masked).strip()
     explicit_business_type = bool(
         context["business_type"].strip()
     )
@@ -909,7 +940,7 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
         )
         # LLM이 별칭 조각("근로자", "A가")을 검색어로 돌려주는 경우가 있다. 그림 검색에 쓸모가 없고 저장되면
         # 나중의 후보 조회에도 그대로 쓰이므로 뺀다.
-        symbol_terms = _drop_alias_pieces(symbol_terms)[:4] or _terms_from_masked(masked_sentence)
+        symbol_terms = _drop_alias_pieces(symbol_terms, masker)[:4] or _terms_from_masked(masked_sentence)
 
         sym = _pick_symbol(
             masker,
@@ -925,7 +956,7 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
                 ),
 
                 # LLM이 추론한 직무는 약한 힌트로만 사용
-                "job_hint": job,
+                "job_hint": job_masked,
 
                 "sentence": masked_sentence,
                 "action_type": action_type,

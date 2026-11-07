@@ -29,7 +29,7 @@ from conftest import auth
 from database import SessionLocal
 import media
 from models import MediaFile, Step, Task, Worker, WorkerNameHistory
-from privacy import Pseudonymizer, given_name_key, name_key
+from privacy import Pseudonymizer, given_name_keys, name_key
 from test_privacy import (  # noqa: F401 - capture는 fixture로 쓴다
     _create_worker,
     _db_files_bytes,
@@ -38,7 +38,7 @@ from test_privacy import (  # noqa: F401 - capture는 fixture로 쓴다
     _publish_assign_log,
     capture,
 )
-from textnorm import fold
+from textnorm import clean_text, fold
 
 # --- 공통 -------------------------------------------------------------------------
 
@@ -69,6 +69,12 @@ def _variants(name: str) -> list[str]:
         name.replace(" ", "  "), name.replace(" ", " "), name.replace(" ", "\n"),
         # 전각 라틴 문자
         "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in name),
+        # 5차 검증: 태그 문자·보충 이형 선택자·interlinear annotation·음악/속기 서식 문자·결합 부호·터키어 İ
+        "\u0301".join(bare), "\U000E0100".join(bare), "\U000E0020".join(bare), "\uFFF9".join(bare),
+        "\U0001D173".join(bare), "\U0001BCA0".join(bare), "\u20DD".join(bare),
+        name.replace("i", "İ").replace("I", "İ"),
+        # 5차 검증: 글자 사이 문장부호(하이픈·점·가운뎃점·아포스트로피·대시)
+        "-".join(bare), ".".join(bare), "·".join(bare), "'".join(bare), "—".join(bare), "\u2027".join(bare),
     }
     if len(bare) > 1:
         out.add(f"{bare[0]} {bare[1:]}")
@@ -80,8 +86,7 @@ def _leaked(name: str, text: str) -> bool:
     folded = fold(text)
     if key and key in folded:
         return True
-    given = given_name_key(key)
-    return bool(given and given in folded)
+    return any(given in folded for given in given_name_keys(key))
 
 
 # --- 1. 단위: 이름 × 앞뒤 × 변형 ----------------------------------------------------
@@ -133,8 +138,11 @@ def test_given_name_of_three_syllable_names_is_masked():
     out = p.mask("민지야, 민지 씨, 현우가, 순신이, 남궁 민지, 황보 현우씨")
     for given in ("민지", "현우", "순신"):
         assert given not in out, out
-    # 성을 뺀 이름도 같은 사람의 별칭이다.
-    assert p.mask("김민지와 민지") == "근로자 A와 근로자 A"
+    # (5차 검증 뒤 방침 변경) 성명과 성을 뺀 이름은 서로 다른 별칭이다 — 같은 별칭이면 되돌릴 때 "민지" 자리가
+    # "김민지"로 바뀌었다. 되돌리면 사업주가 쓴 꼴 그대로 돌아온다.
+    q = Pseudonymizer(["김민지"])
+    assert q.mask("김민지와 민지") == "근로자 A와 근로자 B"
+    assert q.unmask("근로자 A와 근로자 B") == "김민지와 민지"
 
 
 def test_written_alias_is_never_reused_or_rewritten():
@@ -157,9 +165,10 @@ def test_alias_followed_by_latin_gets_a_boundary():
     assert masked == "근로자 A B조는 상자를, 근로자 A OK 확인, 근로자 A abc"
     assert p.unmask(masked) == "홍길동B조는 상자를, 홍길동OK 확인, 홍길동abc"
 
-    many = Pseudonymizer([f"테스트{i:02d}님이" for i in range(28)])  # 28번째(인덱스 27)의 별칭이 "AB"
+    # (5차 검증 뒤 방침 변경) 별칭은 prefix-free(A..Y, ZA..ZY …)라 "AB"라는 별칭은 생기지 않는다.
+    many = Pseudonymizer([f"테스트{i:02d}님이" for i in range(28)])
     masked = many.mask("테스트00님이B조 담당, 테스트27님이는 A조")
-    assert masked == "근로자 A B조 담당, 근로자 AB는 A조"
+    assert masked == "근로자 A B조 담당, 근로자 B는 A조"
     assert many.unmask(masked) == "테스트00님이B조 담당, 테스트27님이는 A조"
 
 
@@ -199,9 +208,9 @@ def _random_names(rng: random.Random) -> list[str]:
 
 
 def test_random_round_trip_fuzz():
-    """무작위 글 6000건: (1) 가린 글에 실명이 없다(게이트 기준), (2) 되돌리면 원문과 같다 — 같은 별칭이 서로 다른
-    꼴을 가린 경우(성을 뺀 이름 등)는 원문 대신 다시 가렸을 때 같은 글이 되는지 본다, (3) 원문에 없던 근로자 실명이
-    되돌린 글에 생기지 않는다(교차 근로자 노출)."""
+    """무작위 글 6000건: (1) 가린 글에 실명이 없다(게이트 기준), (2) 되돌리면 원문(clean_text)과 정확히 같다
+    (5차 검증 뒤: 별칭이 꼴마다 따로이고 자리마다 원래 글자·경계 공백으로 되돌리므로 예외가 없다),
+    (3) 원문에 없던 근로자 실명이 되돌린 글에 생기지 않는다(교차 근로자 노출)."""
     rng = random.Random(20261107)
     exact = 0
     total = 6000
@@ -215,19 +224,14 @@ def test_random_round_trip_fuzz():
         for n in names:
             assert name_key(n) not in fold(masked), (n, text, masked)
         back = p.unmask(masked)
-        single = all(len(c) == 1 for c in p._surfaces.values()) and all(
-            len(v) == 1 for v in p._space_after.values())
-        if single:
-            assert back == text, (names[:5], text, masked, back)
-            exact += 1
-        else:
-            assert Pseudonymizer(names).mask(back) == masked, (names[:5], text, masked, back)
+        assert back == clean_text(text), (names[:5], text, masked, back)
+        exact += 1
         for n in names:
             if name_key(n) not in fold(text):
                 # 원문에 없던 이름은 되돌린 글에도 없어야 한다(다른 이름의 일부로 들어간 경우는 제외).
                 assert name_key(n) not in fold(back) or any(
                     name_key(n) in name_key(o) for o in names if o != n), (n, text, back)
-    assert exact > total * 0.9
+    assert exact == total
 
 
 # --- 3. 게이트 ------------------------------------------------------------------------
@@ -595,3 +599,418 @@ def test_legacy_one_char_name_is_flagged_for_rename(client):
         db.commit()
     w = next(x for x in client.get("/api/workers", headers=auth(token)).json() if x["id"] == wid)
     assert w["name_ambiguous"] is True
+
+
+# --- 5. 5차 검증(519b582) 회귀 -------------------------------------------------------------
+
+_INVISIBLE_SEPARATORS = {
+    "tag": "\U000E0020", "tag_cancel": "\U000E007F", "vs_supplement": "\U000E0100", "vs_last": "\U000E01EF",
+    "interlinear": "￹", "interlinear_end": "￻", "musical": "\U0001D173", "musical_end": "\U0001D17A",
+    "shorthand": "\U0001BCA0", "combining_acute": "́", "combining_enclosing": "⃝", "cgj": "͏",
+    "reserved_fff0": "￰", "plane14_end": "\U000E0FFF", "bell": "\u0007",
+}
+
+
+@pytest.mark.parametrize("sep", sorted(_INVISIBLE_SEPARATORS))
+@pytest.mark.parametrize("name", ["최유리", "김민지", "유리", "John", "Anna Kim"])
+def test_invisible_and_combining_characters_between_letters(name, sep):
+    """5차 검증: 태그 문자·보충 이형 선택자·interlinear·서식 문자·결합 부호가 이름 글자 사이에 끼면 가리기와 게이트를
+    함께 빠져나갔다. 가리지 않은 글은 게이트가 막고, 가린 글에는 이름이 없어야 한다."""
+    ch = _INVISIBLE_SEPARATORS[sep]
+    bare = name.replace(" ", "")
+    for written in (ch.join(bare), bare[0] + ch + bare[1:], ch + name + ch):
+        p = Pseudonymizer([("w1", [name]), ("w2", ["박철수"])])
+        text = f"오늘 {written}가 컵을 닦아요"
+        assert p.leaked_workers({"raw_input": text}) == ["w1"], (sep, repr(text))
+        out = p.mask(text)
+        assert not _leaked(name, out) and p.leaked_workers(out) is None, (sep, repr(text), repr(out))
+        # AI로 가는 글에는 보이지 않는 문자가 남지 않는다. 결합 부호는 공백 같은 다른 글자에 붙은 것만 남는다
+        # (한글 뒤에 붙은 것은 지우고, 이름 사이에 낀 것은 이름과 함께 가려진다).
+        if unicodedata.category(ch) in ("Mn", "Me"):
+            assert not re.search(f"[가-힣A-Za-z]{ch}", out), (sep, repr(out))
+        else:
+            assert ch not in out, (sep, repr(out))
+
+
+def test_turkish_dotted_capital_i_and_dotless_i():
+    p = Pseudonymizer(["Mia", "Kim Lin"])
+    for text in ["MİA가", "Mıa가", "KİM LİN에게", "kım lın", "Mi̇a"]:
+        out = p.mask(text)
+        assert "mia" not in fold(out) and "kimlin" not in fold(out), (text, out)
+        assert p.leaked_workers(out) is None
+
+
+@pytest.mark.parametrize("registered,written", [
+    ("Anne-Marie", "Anne Marie가 컵을"), ("Anne Marie", "Anne-Marie가 컵을"), ("Mary Jane", "Mary-Jane이 컵을"),
+    ("O'Neil", "ONeil이 컵을"), ("ONeil", "O'Neil이 컵을"), ("김민지", "김.민.지가 컵을"), ("김민지", "김·민·지가"),
+    ("김민지", "김-민-지가"), ("김민지", "김‧민‧지가"), ("김민지", "김—민—지가"), ("김민지", "김/민/지가"),
+    ("김민지", "김😀민😀지가"), ("Jean-Luc", "jean luc에게"), ("Jean-Luc", "JEAN–LUC에게"),
+])
+def test_punctuation_between_letters_is_ignored(registered, written):
+    p = Pseudonymizer([("w1", [registered])])
+    assert p.leaked_workers(written) == ["w1"]
+    out = p.mask(written)
+    assert name_key(registered) not in fold(out) and p.leaked_workers(out) is None, out
+    assert p.unmask(out) == clean_text(written)
+
+
+@pytest.mark.parametrize("registered,written,piece", [
+    ("김민지2", "김민지가 컵을 닦아요", "김민지"), ("김민지2", "민지야 컵", "민지"),
+    ("김민지(주방)", "김민지가 컵을", "김민지"), ("김민지 B", "민지가 정리", "민지"), ("김민지B", "김민지 씨", "김민지"),
+    ("John Smith", "John이 컵을 닦아요", "john"), ("John Smith", "Smith 씨가", "smith"),
+    ("Smith John", "John이 정리", "john"), ("응우옌 반 안", "응우옌 씨가 정리", "응우옌"),
+    ("응우옌 반 안", "반안 씨", "반안"), ("Kim 민지", "민지가", "민지"), ("Kim 민지", "Kim이", "kim"),
+    ("Mary-Jane Lee", "Jane이 와요", "jane"),
+])
+def test_name_parts_and_suffixed_names_are_masked_and_gated(registered, written, piece):
+    """5차 검증: 숫자·괄호·한 글자 꼬리표가 붙은 이름과 띄어 쓴 이름의 한 부분(이름·성)이 그대로 나갔다."""
+    p = Pseudonymizer([("w1", [registered]), ("w2", ["박철수"])])
+    assert p.leaked_workers({"x": written}) == ["w1"]
+    out = p.mask(written)
+    assert piece not in fold(out) and p.leaked_workers(out) is None, out
+    assert p.unmask(out) == written
+
+
+def test_suffixed_and_part_names_are_flagged():
+    from privacy import is_ambiguous_name
+    for n in ["김민지2", "김민지(주방)", "김민지 B", "김하나"]:
+        assert is_ambiguous_name(n), n
+    for n in ["김민지", "John Smith", "남궁민지"]:
+        assert not is_ambiguous_name(n), n
+
+
+@pytest.mark.parametrize("people,text", [
+    ([("w", ["최유리"])], "최유리 씨가 유리컵을 닦고 유리창도 닦아요"),
+    ([("a", ["이서준"]), ("b", ["김서준"])], "이 서준이 컵을. 서준아 이것도."),
+    ([("a", ["김민지"]), ("b", ["이민지"])], "김민지 씨가 닦고 민지 씨(이민지)가 정리"),
+    ([("a", ["김서준"]), ("b", ["이서준"])], "김서준은 컵, 서준이는 접시"),
+    ([("w", ["한하나"])], "한하나 씨는 컵을 하나씩 닦으세요"),
+    ([("w", ["이수정"])], "이수정 씨가 수정테이프를 가져와요"),
+    ([("w", ["김민지"])], "김민지 씨, 민지야 컵 닦자"),
+    ([("w", ["김민지"])], "김 민지가 오면 김민지에게 줘"),
+    ([("w", ["John"])], "JOHN 이 컵을, John 이 접시를"),
+    ([("a", ["Ab"]), ("b", ["AB"])], "Ab는 AB조, 근로자 AB와 Ab"),
+    ([("w", ["김민지", "박민지"])], "김민지(예전 이름 박민지) 확인"),
+    ([("w", ["설다영"])], "설다영 B와 설다영x설다영Z"),
+    ([("w", ["이예진"])], "이예진3층 확인, 이예진 x"),
+])
+def test_unmask_restores_each_spot_as_written(people, text):
+    """5차 검증: 한 별칭이 성명과 성을 뺀 이름(또는 옛 이름·다른 띄어쓰기)을 함께 가린 뒤 대표 꼴 하나로 되돌려,
+    "유리컵"이 "최유리컵"으로, "민지 씨(이민지)"가 다른 근로자의 "김민지 씨"로 저장됐다."""
+    p = Pseudonymizer(people)
+    masked = p.mask(text)
+    assert p.leaked_workers(masked) is None
+    assert p.unmask(masked) == text, masked
+
+
+def test_llm_variants_of_alias_are_restored():
+    """LLM이 별칭을 소문자·전각·붙여쓰기로 바꿔 돌려줘도 만든 별칭이면 되돌린다. 사업주가 쓴 모양은 그대로 둔다."""
+    p = Pseudonymizer(["김민지"])
+    assert p.mask("김민지가 컵을") == "근로자 A가 컵을"
+    for llm in ["근로자 a가 컵을", "근로자 Ａ가 컵을", "근로자A가 컵을", "근로자  A가 컵을", "근로자　Ａ가 컵을"]:
+        assert p.unmask(llm) == "김민지가 컵을", llm
+    q = Pseudonymizer(["김민지"])
+    masked = q.mask_obj({"a": "근로자 a 자리에 김민지가"})
+    assert masked["a"] == "근로자 a 자리에 근로자 B가"
+    assert q.unmask(masked["a"]) == "근로자 a 자리에 김민지가"
+
+
+def test_aliases_are_prefix_free_and_dropped_boundary_space_restores_the_right_worker():
+    """5차 검증: 27번째 별칭 'AB'가 'A'의 뒤에 붙어, LLM이 "근로자 A B조"의 공백을 빼면 다른 근로자 실명으로 되돌아갔다."""
+    from privacy import _alias_code
+    codes = [_alias_code(i) for i in range(700)]
+    assert len(set(codes)) == 700
+    assert not any(a != b and b.startswith(a) for a in codes for b in codes)
+
+    names = [f"{a}{b}{c}" for a, b, c in zip("김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노",
+                                             "민서지수하예도시은채유다준현우건태동성재영상진경혜미소나윤아",
+                                             "지연훈민린원윤우호빈수주석희아은정혁철숙라경영나윤리하진연")]
+    p = Pseudonymizer([(f"w{i}", [n]) for i, n in enumerate(names)])
+    text = " ".join(names[1:]) + f" {names[0]}B조는 {names[27]}와 함께"
+    masked = p.mask(text)
+    # LLM이 경계 공백을 뺀다.
+    llm = re.sub(r"(근로자 [A-Z]+) B조", r"\1B조", masked)
+    assert llm != masked
+    assert p.unmask(llm) == text
+    # 경계 공백을 넣지 않은 자리에 붙은 글자는 별칭으로 읽지 않는다.
+    q = Pseudonymizer(["김민지"])
+    q.mask("김민지가")
+    assert q.unmask("근로자 AB조") == "근로자 AB조"
+
+
+def test_alias_never_collides_with_owner_written_shape_prefix():
+    p = Pseudonymizer(["김민지", "이수진"])
+    masked = p.mask_obj({"a": "근로자 AB조와 근로자 Z, 근로자 C", "b": "김민지와 이수진"})
+    assert masked["b"] == "근로자 B와 근로자 D"   # 'A'(AB의 앞부분)와 'C'는 건너뛴다
+    assert p.unmask(masked["a"]) == "근로자 AB조와 근로자 Z, 근로자 C"
+    assert p.unmask(masked["b"]) == "김민지와 이수진"
+
+
+def test_random_round_trip_fuzz_many_workers_and_llm_variants():
+    """고정 시드 왕복 퍼즈 4000건(근로자 1~60명, 이름·조사·라틴/숫자·사업주 별칭 모양·'하나씩'을 섞음).
+    LLM이 별칭을 그대로/공백을 빼고/붙여 쓰고/소문자로 바꿔 돌려줘도 (1) 가린 글에 실명이 없고 (2) 원문에 없던
+    근로자 실명이 되돌린 글에 생기지 않는다. 그대로 돌려주면 원문과 정확히 같다."""
+    rng = random.Random(20261107)
+    sur = "김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노하곽성차주우구민나진지엄"
+    g1, g2 = "민서지수하예도시은채유다준현우건태동성재영상진경혜미소나윤아", "지연훈민린원윤우호빈수주석희아은정혁철숙라경영나윤리하진연"
+    words = ["컵을", "닦으세요", "상자", "에게", "가", "는", "와", "씨", "님", "B조", "A동", "1번", "OK", "근로자", "휴게실",
+             "x", "Kim", "근로자 A", "근로자B", "하나씩", " ", "  ", ",", ".", "근로자 Ab", "3층", "QR", "A", "Z", "TV"]
+    for it in range(4000):
+        k = rng.choice([1, 2, 5, 30, 35, 60])
+        names, seen = [], set()
+        while len(names) < k:
+            n = rng.choice(sur) + rng.choice(g1) + rng.choice(g2)
+            if fold(n) not in seen:
+                seen.add(fold(n))
+                names.append(n)
+        present = rng.sample(range(k), min(k, rng.randint(1, 4)))
+        text = "".join(names[rng.choice(present)] if rng.random() < .4 else rng.choice(words)
+                       for _ in range(rng.randint(2, 10)))
+        p = Pseudonymizer([(f"w{i}", [n]) for i, n in enumerate(names)])
+        masked = p.mask_obj({"raw": text})["raw"]
+        assert p.leaked_workers(masked) is None, (text, masked)
+        mode = it % 4
+        llm = masked
+        if mode == 1:
+            llm = re.sub(r"(근로자 [A-Z]+) (?=[A-Z])", r"\1", llm)
+        elif mode == 2:
+            llm = llm.replace("근로자 ", "근로자")
+        elif mode == 3:
+            codes = p.produced_codes()
+            llm = re.sub(r"근로자 ([A-Z]+)", lambda m: "근로자 " + (m.group(1).lower() if m.group(1) in codes
+                                                                  else m.group(1)), llm)
+        back = p.unmask(llm)
+        if mode == 0:
+            assert back == clean_text(text), (text, masked, back)
+        of, bf = fold(text), fold(back)
+        for n in names:
+            assert bf.count(fold(n)) <= of.count(fold(n)), (n, text, llm, back)
+
+
+def test_drop_alias_pieces_keeps_ordinary_latin_terms():
+    """5차 검증: 대문자 1~2자로 시작하는 낱말을 모두 빼서 'TV', 'PC', 'CD플레이어'가 그림 검색어에서 사라졌다."""
+    import main
+    p = Pseudonymizer(["김민지"])
+    p.mask("김민지가")
+    assert main._drop_alias_pieces(["TV", "리모컨", "PC", "근로자", "A가", "CD플레이어", "OK", "근로자 A의"], p) == \
+        ["TV", "리모컨", "PC", "CD플레이어", "OK"]
+
+
+def test_delete_scrub_handles_overlaps_and_common_words():
+    from privacy import NameMatcher, scrub_names_detail
+    # 남은 근로자 이름이 앞에서 겹쳐도 삭제된 이름을 지운다(겹친 범위 전체).
+    m = NameMatcher([("keep", ["수민"]), ("del", ["민지"])])
+    assert scrub_names_detail("수민지 확인", m, {1}) == ("근로자 확인", False)
+    m = NameMatcher([("keep", ["지수"]), ("del", ["민지"])])
+    assert scrub_names_detail("민지수가 컵을", m, {1}) == ("근로자가 컵을", False)
+    # 남은 근로자의 이름 안에 통째로 들어 있으면 그 사람 이름이므로 둔다.
+    m = NameMatcher([("del", ["민지"]), ("keep", ["김민지"])])
+    assert scrub_names_detail("민지와 김민지는", m, {0}) == ("근로자와 김민지는", False)
+    # 일반 낱말과 같은 키는 자동으로 바꾸지 않고 확인 필요로 알린다.
+    m = NameMatcher([("del", ["김하나"]), ("keep", ["이수정"])])
+    assert scrub_names_detail("컵을 하나씩 닦고 하나님께 감사", m, {0}) == ("컵을 하나씩 닦고 하나님께 감사", True)
+    assert scrub_names_detail("김하나 씨, 하나씩", m, {0}) == ("근로자 씨, 하나씩", True)
+    assert scrub_names_detail("이수정과 하나 둘 셋", m, {0}) == ("이수정과 하나 둘 셋", True)
+    # 변형(태그 문자·하이픈·NFD)도 지운다.
+    m = NameMatcher([("del", ["도해진"])])
+    assert scrub_names_detail("도\U000E0020해진, 도-해-진, " + unicodedata.normalize("NFD", "해진아"), m, {0})[0] == \
+        "근로자, 근로자, 근로자아"
+
+
+def test_delete_with_overlap_and_common_word_end_to_end(client, capture):
+    token = _new_employer(client)
+    w_del = _create_worker(client, token, "민지")
+    _create_worker(client, token, "지수")
+    t1 = client.post("/api/tasks", json={"raw_input": "민지수가 컵을 닦아요"}, headers=auth(token)).json()
+    r = client.delete(f"/api/workers/{w_del}", headers=auth(token))
+    assert [m["task_id"] for m in r.json()["name_mentions"]] == [t1["id"]]
+    with SessionLocal() as db:
+        assert "민지" not in db.get(Task, t1["id"]).raw_input
+
+    w_hana = _create_worker(client, token, "김하나")
+    t2 = client.post("/api/tasks", json={"raw_input": "컵을 하나씩 닦고 김하나 씨는 쉬어요"}, headers=auth(token)).json()
+    r = client.delete(f"/api/workers/{w_hana}", headers=auth(token))
+    mention = next(m for m in r.json()["name_mentions"] if m["task_id"] == t2["id"])
+    assert mention["needs_review"] is True
+    with SessionLocal() as db:
+        assert db.get(Task, t2["id"]).raw_input == "컵을 하나씩 닦고 근로자 씨는 쉬어요"
+
+
+def test_invisible_and_punctuated_names_end_to_end(client, capture, monkeypatch):
+    """5차 검증 API 재현: 태그 문자·결합 부호·이형 선택자가 낀 이름이 분해와 AAC job 칸에 그대로 나갔다."""
+    searched = []
+    monkeypatch.setattr(ai_client, "search_aac", lambda query, context=None, limit=5: (
+        searched.append({"query": query, "context": context}) or {"query": query, "matches": []}))
+    token = _new_employer(client)
+    _create_worker(client, token, "최유리")
+    _create_worker(client, token, "Anne-Marie")
+    _create_worker(client, token, "김민지2")
+    r = client.post("/api/tasks", json={
+        "raw_input": "최\U000e0020유\U000e0020리가 컵을 닦아요. 유́리 정리. Anne Marie도. 민지야 쉬어."},
+        headers=auth(token))
+    assert r.status_code == 201, r.text
+    assert r.json()["steps"][0]["sentence"].startswith("최유리가 컵을 닦아요")
+    client.post("/api/aac/search", json={"query": "컵", "job": "최\U000E0100유\U000E0100리 카페"}, headers=auth(token))
+    assert searched
+    sent = fold(_all_sent(capture, searched))
+    for piece in ("유리", "annemarie", "민지"):
+        assert piece not in sent, piece
+    assert "\U000e0020" not in capture.dump() and "\U000E0100" not in json.dumps(searched, ensure_ascii=False)
+
+
+# --- 6. 5차 검증 라운드 2 회귀 ---------------------------------------------------------------
+
+from test_privacy import _coaching_setup  # noqa: E402
+
+
+@pytest.mark.parametrize("registered,written,piece", [
+    ("황보영", "보영씨가 컵을 닦아요", "보영"), ("선우진", "우진이가 바닥을 닦아요", "우진"),
+    ("서문탁", "문탁 씨 와요", "문탁"), ("남궁민지", "궁민지가", "궁민지"), ("남궁민지", "민지야", "민지"),
+    ("제갈현", "갈현이 와", "갈현"),
+])
+def test_compound_surname_looking_names_mask_both_splits(registered, written, piece):
+    """라운드 2: 첫 두 글자가 복성 목록에 있으면 늘 복성으로 보고 두 글자를 떼어, 성이 한 글자인 흔한 경우
+    ("황보영" = 황 + 보영)의 이름이 그대로 나갔다. 두 가지로 모두 나눠 가린다."""
+    p = Pseudonymizer([("w1", [registered]), ("w2", ["박철수"])])
+    assert p.leaked_workers({"x": written}) == ["w1"]
+    out = p.mask(written)
+    assert piece not in fold(out) and p.leaked_workers(out) is None, out
+    assert p.unmask(out) == written
+
+
+@pytest.mark.parametrize("registered,written", [
+    ("김민지", "민진 오늘 쉬어"), ("김민지", "민질 불러 줘"), ("지수", "지순 늦어"), ("하나", "하날 봐"),
+    ("Kim 민지", "민진 왔어"),
+])
+def test_contracted_particle_forms_are_masked(registered, written):
+    """라운드 2(minor): 받침 없는 이름 끝 글자에 조사 ㄴ·ㄹ이 붙은 꼴("민진" = 민지는)이 그대로 나갔다."""
+    p = Pseudonymizer([("w1", [registered])])
+    assert p.leaked_workers(written) == ["w1"]
+    out = p.mask(written)
+    assert out.startswith("근로자 A") and p.leaked_workers(out) is None, out
+    assert p.unmask(out) == written
+
+
+@pytest.mark.parametrize("registered,written,piece", [
+    ("José", "Jose가 JOSE와", "jose"), ("İrem", "Irem 씨", "irem"), ("Nguyễn Thị Lan", "Nguyen Thi Lan, Lan 씨", "lan"),
+    ("Nguyen Van An", "Nguyen 씨가 박스를", "nguyen"), ("Kim 민지", "민지가 컵을", "민지"),
+    ("John Smith", "Smith 홀", "smith"), ("Zoë", "ZOE와 zoe", "zoe"),
+])
+def test_diacritics_and_latin_parts(registered, written, piece):
+    p = Pseudonymizer([("w1", [registered])])
+    assert p.leaked_workers({"x": written}) == ["w1"]
+    out = p.mask(written)
+    assert piece not in fold(out) and p.leaked_workers(out) is None, out
+
+
+def test_alias_with_separator_from_llm_is_restored_but_owner_text_kept():
+    """라운드 2(minor): LLM이 "근로자-A"·"근로자_A"로 돌려주면 별칭째 저장됐다. 사업주가 쓴 "근로자-A"는 그대로 둔다."""
+    p = Pseudonymizer(["김민지"])
+    assert p.mask("김민지가 컵을") == "근로자 A가 컵을"
+    for llm in ["근로자-A가 컵을", "근로자_A가 컵을", "근로자 - A가 컵을", "근로자·A가 컵을", "근로자－Ａ가 컵을"]:
+        assert p.unmask(llm) == "김민지가 컵을", llm
+    q = Pseudonymizer(["김민지"])
+    masked = q.mask_obj({"a": "근로자-A 자리에 김민지가"})
+    assert masked["a"] == "근로자-A 자리에 근로자 B가"
+    assert q.unmask(masked["a"]) == "근로자-A 자리에 김민지가"
+
+
+@pytest.mark.parametrize("text", ["박민지였던 김민지에게 상자를 준다", "민지야, 김민지에게", "박민지가 김민지에게 민지야"])
+def test_current_and_old_name_restore_to_their_own_spelling(text):
+    """라운드 2: 현재 이름·옛 이름·성 뺀 이름이 한 별칭으로 묶여, 되돌릴 때 현재 이름이 옛 이름으로 바뀌어 저장됐다."""
+    p = Pseudonymizer([("w", ["김민지", "박민지"])])
+    masked = p.mask(text)
+    assert p.leaked_workers(masked) is None
+    assert len(set(re.findall(r"근로자 [A-Z]+", masked))) == len(re.findall(r"근로자 [A-Z]+", masked))
+    assert p.unmask(masked) == text
+
+
+def test_thirty_workers_collapsed_boundary_never_restores_another_worker():
+    """라운드 2 재현(test_collapsed_boundary_restores_other_worker): 30명 사업장에서 LLM이 "근로자 A B조"를
+    "근로자 AB조"로 붙이면 별칭 AB인 다른 근로자 실명으로 되돌아갔다."""
+    rest = [f"{a}{b}{c}" for a, b, c in zip("이박최강조윤장임한오서신권황안송류전홍고문양손배백허유남",
+                                          "도시은채유다준현우건태동성재영상진경혜미소나윤아하예지수",
+                                          "훈린원윤우호빈수주석희아은정혁철숙라경영나윤리하진연지민")]
+    names = (["김민수", "정서연"] + rest)[:30]
+    assert len(names) == 30
+    p = Pseudonymizer([(f"w{i}", [n]) for i, n in enumerate(names)])
+    text = "김민수B조와 정서연는 상자를 옮긴다"
+    masked = p.mask(text)
+    for llm in (masked, re.sub(r"(근로자 [A-Z]+) (?=[A-Z])", r"\1", masked)):
+        assert p.unmask(llm) == text, llm
+
+
+def test_delete_scrub_leaves_common_words_inside_other_words():
+    """라운드 2: 삭제 스크럽이 일반 낱말 속 이름까지 '근로자'로 바꿔 DB 원문이 영구히 망가졌다."""
+    from privacy import NameMatcher, scrub_names_detail
+    m = NameMatcher([("del", ["김하나"]), ("del2", ["수정"]), ("del3", ["보람"])])
+    for text in ["컵을 하나씩 닦고 수정할 곳을 확인.", "컵 하나를", "하나둘", "이하나 고객", "보람찬 하루", "하날 봐"]:
+        assert scrub_names_detail(text, m, {0, 1, 2}) == (text, True), text
+    assert scrub_names_detail("하나 씨가 왔다", m, {0}) == ("근로자 씨가 왔다", False)
+    assert scrub_names_detail("수정님 확인", m, {1}) == ("근로자님 확인", False)
+    assert scrub_names_detail("김하나가 왔다", m, {0}) == ("근로자가 왔다", False)
+    # 옛 이름이 남은 근로자의 현재 이름과 같으면 남은 사람 이름이므로 지우지 않는다.
+    m = NameMatcher([("a", ["박서연", "김민지"]), ("b", ["김민지"])])
+    assert scrub_names_detail("김민지가 컵을 닦는다.", m, {0}) == ("김민지가 컵을 닦는다.", False)
+
+
+def test_delete_scrubs_deleted_name_from_other_workers_notes(client, capture):
+    """라운드 2: 근로자를 지운 뒤에도 그 실명이 다른 근로자 메모에 남아, 가리기·게이트 명단에서 빠진 이름이
+    코칭과 직무 생성의 worker_note로 그대로 나갔다(fail-open)."""
+    token = _new_employer(client)
+    wid, task = _coaching_setup(client, token, capture, name="박서준")
+    gone = _create_worker(client, token, "김민지")
+    gone2 = _create_worker(client, token, "John Smith")
+    _grant(client, token, wid)
+    assert client.patch(f"/api/workers/{wid}", json={
+        "note": "김민지와 같이 일하면 안정됨. John Smith와 민지 씨도", "ai_note_allowed": True},
+        headers=auth(token)).status_code == 200
+    for target in (gone, gone2):
+        r = client.delete(f"/api/workers/{target}", headers=auth(token))
+        assert r.status_code == 200, r.text
+        assert {"worker_id": wid, "field": "note", "needs_review": False} in r.json()["name_mentions"]
+    with SessionLocal() as db:
+        note = db.get(Worker, wid).note
+    assert "민지" not in note and "John" not in note and "Smith" not in note, note
+    capture.calls.clear()
+    client.get(f"/api/dashboard/tasks/{task['id']}/coaching?worker_id={wid}", headers=auth(token))
+    r = client.post("/api/tasks", json={"raw_input": "컵을 닦아요", "worker_id": wid}, headers=auth(token))
+    assert r.status_code == 201, r.text
+    notes = [c[1]["context"].get("worker_note") for c in capture.calls if c[0] in ("coaching", "decompose")]
+    assert len(notes) == 2 and all(n for n in notes), notes
+    sent = fold(capture.dump())
+    for piece in ("민지", "john", "smith"):
+        assert piece not in sent, piece
+
+
+def test_compound_and_contracted_names_end_to_end(client, capture):
+    token = _new_employer(client)
+    _create_worker(client, token, "황보영")
+    _create_worker(client, token, "선우진")
+    _create_worker(client, token, "김민지")
+    r = client.post("/api/tasks", json={"raw_input": "보영씨가 컵을 닦아요. 우진이가 바닥을. 민진 쉬어."},
+                    headers=auth(token))
+    assert r.status_code == 201, r.text
+    assert r.json()["steps"][0]["sentence"] == "보영씨가 컵을 닦아요."
+    sent = fold(capture.dump())
+    for piece in ("보영", "우진", "민진"):
+        assert piece not in sent, piece
+
+
+def test_llm_job_with_alias_is_stored_unmasked(client, capture, monkeypatch):
+    """라운드 2(minor): LLM이 돌려준 job을 별칭째 Task.job에 저장해, 다음 요청에서 사업주 별칭 모양 글로 섞였다."""
+    def fake_decompose(raw_input, context=None):
+        capture.calls.append(("decompose", {"raw_input": raw_input, "context": context}))
+        return {"task_title": "컵 닦기", "job": "근로자 A 담당 카페",
+                "steps": [{"order": 1, "sentence": "컵을 닦아요.", "action_type": "other",
+                           "symbol_query": ["컵"], "keywords": []}]}
+    monkeypatch.setattr(ai_client, "decompose", fake_decompose)
+    token = _new_employer(client)
+    _create_worker(client, token, "김민지")
+    r = client.post("/api/tasks", json={"raw_input": "김민지가 컵을 닦아요"}, headers=auth(token))
+    assert r.status_code == 201, r.text
+    with SessionLocal() as db:
+        assert db.get(Task, r.json()["id"]).job == "김민지 담당 카페"
+    # 그림 검색 힌트(AI로 감)에는 별칭 꼴로 간다.
+    hints = [c[1]["context"].get("job_hint") for c in capture.calls if c[0] == "map_symbols"]
+    assert hints and all(h == "근로자 A 담당 카페" for h in hints), hints
