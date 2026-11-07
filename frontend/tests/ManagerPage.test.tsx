@@ -9,6 +9,7 @@ const removeStepPhoto = vi.fn();
 const listWorkers = vi.fn();
 const publish = vi.fn();
 const assign = vi.fn();
+const updateTask = vi.fn();
 // 자동 채택 못 한(needs_fallback=true) 단계는 마운트 시 후보를 조회한다 — 목이 없으면 깨진다.
 const stepSymbolCandidates = vi.fn().mockResolvedValue({ step_id: "s1", reason: "no_candidate", candidates: [] });
 
@@ -22,6 +23,7 @@ vi.mock("../src/api", () => ({
     publish: (id: string) => publish(id),
     assign: (id: string, workerIds: string[]) => assign(id, workerIds),
     updateStep: vi.fn(),
+    updateTask: (id: string, patch: unknown) => updateTask(id, patch),
   },
 }));
 
@@ -44,6 +46,7 @@ beforeEach(() => {
   listWorkers.mockReset();
   publish.mockReset();
   assign.mockReset();
+  updateTask.mockReset();
   createTask.mockResolvedValue({ id: "task-1", title: "직무", status: "draft", steps: [baseStep] });
   listWorkers.mockResolvedValue([]);
 });
@@ -231,5 +234,45 @@ describe("ManagerPage — 근로자 특성 메모 대상", () => {
     await user.click(screen.getByRole("button", { name: "단계로 나누기" }));
     await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
     expect(createTask.mock.calls[1][1]).toMatchObject({ worker_id: "w1", worker_note: "그림 선호" });
+  });
+});
+
+
+// 왜(Phase 0.2 라운드 3): 근로자를 지워도 서버는 직무 글을 고치지 않는다. 삭제된 이름이 남은 직무는 AI 기능이
+// 꺼지므로, 검토 화면이 그 사실을 알리고 직무 칸을 고칠 수 있어야 한다(고치면 플래그가 풀린다).
+describe("ManagerPage 삭제된 근로자 이름 안내", () => {
+  it("이름이 남은 직무에 안내를 띄우고, 직무 원문을 고쳐 저장하면 안내가 사라진다", async () => {
+    const user = userEvent.setup();
+    createTask.mockResolvedValue({
+      id: "task-1", title: "유리한테 컵 받기", status: "draft", text_review: true, name_review: true,
+      raw_input: "유리한테 컵을 받아요", business_type: "", work_environment: "",
+      steps: [{ ...baseStep, sentence: "유리한테 컵을 받아요", name_review: true }],
+    });
+    updateTask.mockResolvedValue({
+      id: "task-1", title: "컵 받기", status: "draft", text_review: false, name_review: false,
+      raw_input: "동료에게 컵을 받아요", business_type: "", work_environment: "",
+      steps: [{ ...baseStep, sentence: "동료에게 컵을 받아요", name_review: false }],
+    });
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("직무 글에 삭제된 근로자 이름이 남아 있어 AI 기능이 꺼져 있습니다 — 고쳐 주세요");
+    expect(screen.getByText(/삭제된 근로자 이름이 남아 있어요 — 이 문장을 고쳐 주세요/)).toBeInTheDocument();
+    const raw = screen.getByLabelText("직무 원문 고치기");
+    await user.clear(raw);
+    await user.type(raw, "동료에게 컵을 받아요");
+    await user.click(screen.getByRole("button", { name: "직무 글 저장" }));
+    await waitFor(() => expect(updateTask).toHaveBeenCalledWith("task-1", { raw_input: "동료에게 컵을 받아요" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(screen.getByText(/AI 기능이 다시 켜졌어요/)).toBeInTheDocument();
+  });
+
+  it("이름이 남지 않은 직무에는 안내를 띄우지 않는다", async () => {
+    const user = userEvent.setup();
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    await screen.findByLabelText("1단계 문장");
+    expect(screen.queryByText(/삭제된 근로자 이름이 남아/)).not.toBeInTheDocument();
   });
 });

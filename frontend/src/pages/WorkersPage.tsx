@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Download, KeyRound, Trash2, UserPlus, UserRound } from "lucide-react";
 import { api, AuthError, type ConsentSubject, type ConsentType, type Worker, type WorkerWithCode } from "../api";
+import { NAME_REVIEW_NOTICE, nameCoreLength } from "../names";
 import { maskedAccessCode } from "../workerCodes";
 
 // 직접 정하는 코드는 4~12자리 숫자만 받는다(서버와 같은 규칙). 비우면 서버가 6자리를 만든다.
@@ -65,6 +66,8 @@ export default function WorkersPage() {
   const [workplaceCode, setWorkplaceCode] = useState<string | null>(null);
   // 근로자별 메모 입력 중인 값. 저장 버튼을 누를 때만 서버로 보낸다.
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  // 삭제된 근로자 이름이 남아 AI 기능이 꺼진 직무(삭제 응답 name_mentions). 직무 검토 화면으로 가서 고치게 링크를 건다.
+  const [reviewTasks, setReviewTasks] = useState<{ id: string; title: string }[]>([]);
 
   useEffect(() => {
     // 사업장 코드는 근로자 기기에 한 번 입력해 두는 값이다. 못 불러와도 근로자 관리는 계속 쓸 수 있게
@@ -88,9 +91,10 @@ export default function WorkersPage() {
       setError("이름을 입력해 주세요.");
       return;
     }
-    // 서버(schemas.WorkerCreate)와 같은 규칙: 한 글자 이름은 AI로 보낼 글에서 가릴 수 없어 받지 않는다.
-    if (Array.from(name.trim()).length < 2) {
-      setError("이름은 두 글자 이상으로 입력해 주세요. 한 글자 이름은 AI로 보낼 때 가릴 수 없어요.");
+    // 서버(schemas.WorkerCreate)와 같은 규칙: 이름의 핵심(괄호·숫자·한 글자 영문 꼬리표·문장부호를 뗀 부분)이
+    // 한 글자면 AI로 보낼 글에서 가릴 수 없어 받지 않는다("민(주방)"·"민 B"도 핵심은 "민" 한 글자다).
+    if (nameCoreLength(name) < 2) {
+      setError("이름은 두 글자 이상으로 입력해 주세요(괄호·숫자·한 글자 영문 꼬리표·문장부호는 세지 않아요). 한 글자 이름은 AI로 보낼 때 가릴 수 없어요.");
       return;
     }
     if (code.trim() && !CODE_RE.test(code.trim())) {
@@ -208,7 +212,7 @@ export default function WorkersPage() {
   async function removeWorker(id: string, displayName: string) {
     if (!window.confirm(
       `근로자 '${displayName}'을(를) 삭제할까요?\n이 근로자의 배정·수행 기록·동의 기록도 함께 지워지고 되돌릴 수 없어요.\n`
-      + "직무 글에 적은 이 근로자의 이름은 '근로자'로 바뀌어요.\n"
+      + "직무 글은 그대로 두지만, 이 근로자 이름이 남은 글은 AI 기능이 꺼져요(고치면 다시 켜져요).\n"
       + "필요하면 먼저 '내보내기'로 데이터를 받아 두세요.",
     )) {
       return;
@@ -218,14 +222,18 @@ export default function WorkersPage() {
     try {
       const result = await api.deleteWorker(id);
       setWorkers((prev) => prev.filter((w) => w.id !== id));
-      // 서버가 직무 글·다른 근로자 메모에서 이 근로자의 이름을 '근로자'로 바꿨다(name_mentions). 확인하게 알린다.
+      // 서버는 직무 글·다른 근로자 메모를 고치지 않는다. 삭제된 이름이 남은 곳(name_mentions)은 AI 기능이 꺼지므로
+      // 사업주가 고치게 알린다. 메모 플래그는 목록에도 보이게 바로 반영한다.
       const mentions = result.name_mentions ?? [];
       const taskMentions = mentions.filter((m) => m.task_id);
       const noteMentions = mentions.filter((m) => m.worker_id);
+      const noteIds = new Set(noteMentions.map((m) => m.worker_id));
+      setReviewTasks(taskMentions.map((m) => ({ id: m.task_id as string, title: m.title ?? "" })));
+      setWorkers((prev) => prev.map((w) => (noteIds.has(w.id) ? { ...w, note_review: true } : w)));
       let message = `근로자 '${displayName}'을(를) 삭제했습니다.`;
       if (taskMentions.length > 0) {
         const titles = taskMentions.map((m) => `'${m.title}'`).join(", ");
-        message += ` 이름이 적힌 직무를 확인해 주세요(이름은 '근로자'로 바꿨어요): ${titles}.`;
+        message += ` ${NAME_REVIEW_NOTICE}: ${titles}.`;
       }
       if (noteMentions.length > 0) {
         const names = noteMentions
@@ -233,11 +241,7 @@ export default function WorkersPage() {
           .filter(Boolean)
           .map((n) => `'${n}'`)
           .join(", ");
-        message += ` 다른 근로자 메모에 적힌 이름도 바꿨어요${names ? `: ${names}` : ""}.`;
-      }
-      const review = mentions.filter((m) => m.needs_review);
-      if (review.length > 0) {
-        message += " 이름이 일반 낱말과 같아(예: '하나') 그대로 둔 자리가 있어요. 이름이면 직접 고쳐 주세요.";
+        message += ` 다른 근로자 메모에도 이름이 남아 있어 그 메모는 AI로 보내지 않아요 — 고쳐 주세요${names ? `: ${names}` : ""}.`;
       }
       if (result.wal_checkpointed === false) {
         message += " 다른 화면이 데이터를 읽는 중이라 디스크 정리는 다음 정리 작업 때 끝나요.";
@@ -269,6 +273,17 @@ export default function WorkersPage() {
 
       {error && <div role="alert" className="mb-4 rounded-lg bg-red-50 p-3 text-sm text-red-800">{error}</div>}
       {notice && <div role="status" className="mb-4 rounded-lg bg-green-50 p-3 text-sm text-green-800">{notice}</div>}
+      {reviewTasks.length > 0 && (
+        <ul aria-label="고쳐야 할 직무" className="mb-4 space-y-1 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+          {reviewTasks.map((t) => (
+            <li key={t.id}>
+              <a className="font-semibold underline" href={`/manager?task=${encodeURIComponent(t.id)}`}>
+                &apos;{t.title}&apos; 고치기
+              </a>
+            </li>
+          ))}
+        </ul>
+      )}
 
       <section className="mb-6 rounded-2xl border border-paper-200 bg-white p-5 shadow-sm">
         <h2 className="mb-3 text-sm font-bold text-ink-900">근로자 추가</h2>
@@ -298,6 +313,9 @@ export default function WorkersPage() {
           </button>
         </div>
         <p className="mt-2 text-xs text-ink-500">
+          이름은 괄호·숫자·한 글자 영문 꼬리표(예: &quot;민(주방)&quot;, &quot;민 B&quot;)를 뺀 부분이 두 글자 이상이어야 해요.
+        </p>
+        <p className="mt-1 text-xs text-ink-500">
           접속 코드를 비워 두면 겹치지 않는 6자리 숫자를 자동으로 만들어요. 직접 정할 때는 4~12자리 숫자로 입력해 주세요.
         </p>
       </section>
@@ -327,10 +345,15 @@ export default function WorkersPage() {
                         <span className="ml-1.5 font-semibold text-signal-red">짧은 코드예요 — 새로 만들어 주세요</span>
                       )}
                     </p>
+                    {w.note_review && (
+                      <p className="text-xs font-semibold text-signal-red">
+                        메모에 삭제된 근로자 이름이 남아 있어 AI 기능이 꺼져 있습니다 — 고쳐 주세요.
+                      </p>
+                    )}
                     {w.name_ambiguous && (
                       // 일반 낱말과 같은 이름은 같은 글자의 낱말까지 가려지고, 예전 한 글자 이름은 다 가리지 못한다.
                       <p className="text-xs text-signal-red">
-                        {Array.from(w.display_name.trim()).length < 2
+                        {nameCoreLength(w.display_name) < 2
                           ? "한 글자 이름은 AI로 보낼 때 다 가리지 못해요. 두 글자 이상으로 바꿔 주세요."
                           : "이름이 일반 낱말과 같아 AI로 보낼 때 같은 글자의 낱말도 가려져요. 직무 문장에는 이름 대신 '근로자'라고 써 주세요."}
                       </p>

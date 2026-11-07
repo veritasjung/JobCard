@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { GripVertical, Plus, Trash2 } from "lucide-react";
-import { api, type AacMatch, type Step, type StepSymbolCandidates, type Task, type Worker } from "../api";
+import { api, type AacMatch, type Step, type StepSymbolCandidates, type Task, type TaskFields, type Worker } from "../api";
+import { NAME_REVIEW_NOTICE } from "../names";
 import { ActionChip } from "../actions";
 import { maskedAccessCode } from "../workerCodes";
 import { mergeStepMedia, useMediaRefresh } from "../media";
@@ -18,6 +19,15 @@ export default function ManagerPage() {
   // 기록된 경우에만 서버가 AI로 보낸다(그 밖에는 서버가 메모를 버린다).
   const [noteWorkerId, setNoteWorkerId] = useState("");
   const [task, setTask] = useState<Task | null>(null);
+  // 근로자 삭제 알림의 '고치기' 링크(/manager?task=<id>)로 들어오면 그 직무를 연다. 삭제된 근로자 이름이 남은 직무는
+  // AI 기능이 꺼져 있어 사업주가 글을 고쳐야 한다(서버는 사업주 글을 고치지 않는다).
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("task");
+    if (!id) return;
+    api.getTask(id).then(setTask).catch(() => undefined);
+  }, []);
+  // 직무 칸(제목·원문·업종·환경) 수정 초안. 삭제된 이름이 남은 칸을 고칠 때만 쓴다.
+  const [taskDraft, setTaskDraft] = useState<TaskFields | null>(null);
   // 업로드 사진의 서명 URL은 만료된다(검토 화면을 오래 열어 둔 경우). 못 불러오면 직무를 다시 받아 URL만 바꾼다.
   const onMediaError = useMediaRefresh(async () => {
     if (!task) return;
@@ -163,6 +173,21 @@ export default function ManagerPage() {
     };
   }, [task, stepCandidates]);
 
+  async function handleSaveTaskText() {
+    if (!task || !taskDraft) return;
+    setError(null);
+    try {
+      const updated = await api.updateTask(task.id, taskDraft);
+      setTask(updated);
+      setTaskDraft(null);
+      setNotice(updated.text_review
+        ? "저장했어요. 아직 삭제된 근로자 이름으로 보이는 글자가 남아 있어요."
+        : "저장했어요. 직무 글의 AI 기능이 다시 켜졌어요.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "직무 글을 저장하지 못했습니다.");
+    }
+  }
+
   async function handleEditSentence(stepId: string, sentence: string) {
     if (!task) return;
     const updated = await api.updateStep(task.id, stepId, { sentence });
@@ -306,7 +331,7 @@ export default function ManagerPage() {
     setError(null);
     setNotice(null);
     try {
-      await api.deleteWorker(workerId);
+      const result = await api.deleteWorker(workerId);
       const remaining = workers.filter((w) => w.id !== workerId);
       setWorkers(remaining);
       setSelectedWorkerIds((prev) => {
@@ -315,7 +340,12 @@ export default function ManagerPage() {
         next.delete(workerId);
         return next;
       });
-      setNotice(`근로자 '${name}'을(를) 삭제했습니다.`);
+      // 서버는 직무 글을 고치지 않는다. 삭제된 이름이 남은 직무는 AI 기능이 꺼지므로 알린다.
+      const titles = (result?.name_mentions ?? []).filter((m) => m.task_id).map((m) => `'${m.title}'`);
+      setNotice(`근로자 '${name}'을(를) 삭제했습니다.${titles.length ? ` ${NAME_REVIEW_NOTICE}: ${titles.join(", ")}.` : ""}`);
+      if (task && result?.name_mentions?.some((m) => m.task_id === task.id)) {
+        api.getTask(task.id).then(setTask).catch(() => undefined);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "근로자 삭제에 실패했습니다.");
     }
@@ -530,6 +560,40 @@ export default function ManagerPage() {
           <p className="mt-1 text-sm text-slate-600">
             근로자가 보게 될 화면과 같은 순서입니다. 손잡이를 끌어 순서를 바꾸고, 문장을 다듬거나 단계를 추가할 수 있습니다.
           </p>
+          {(task.text_review || task.steps.some((s) => s.name_review)) && (
+            // 삭제된 근로자 이름이 남은 직무: 서버의 최종 게이트가 이 글이 든 AI 요청을 막는다. 고치면 다시 켜진다.
+            <div role="alert" className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+              <p className="font-semibold">{NAME_REVIEW_NOTICE}.</p>
+              <p className="mt-1 text-xs">
+                {task.text_review
+                  ? "직무 제목·원문·업종·환경 중에 이름이 남아 있어요. 아래에서 고쳐 주세요."
+                  : "표시된 단계 문장을 고쳐 주세요. 이 단계는 음성 대신 기기 음성으로 읽어요."}
+              </p>
+              {task.text_review && (
+                <div className="mt-2 space-y-2">
+                  {([
+                    ["title", "직무 제목"], ["raw_input", "직무 원문"],
+                    ["business_type", "업종"], ["work_environment", "작업 환경"],
+                  ] as const).map(([field, label]) => (
+                    <label key={field} className="block text-xs font-medium">
+                      {label}
+                      <textarea
+                        aria-label={`${label} 고치기`}
+                        rows={field === "raw_input" ? 3 : 1}
+                        className="mt-1 w-full rounded border border-amber-300 bg-white px-2 py-1 text-sm text-slate-900"
+                        value={taskDraft?.[field] ?? task[field] ?? ""}
+                        onChange={(e) => setTaskDraft((d) => ({ ...(d ?? {}), [field]: e.target.value }))}
+                      />
+                    </label>
+                  ))}
+                  <button type="button" onClick={handleSaveTaskText} disabled={!taskDraft}
+                          className="rounded bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50">
+                    직무 글 저장
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           <ol className="mt-3 space-y-3">
             {task.steps.map((s, idx) => (
               <li
@@ -608,6 +672,11 @@ export default function ManagerPage() {
                       if (e.target.value !== s.sentence) handleEditSentence(s.id, e.target.value);
                     }}
                   />
+                  {s.name_review && (
+                    <p className="mt-1 text-xs font-semibold text-amber-800">
+                      삭제된 근로자 이름이 남아 있어요 — 이 문장을 고쳐 주세요.
+                    </p>
+                  )}
                   <div className="mt-1 flex items-center gap-2 text-xs text-slate-400">
                     <ActionChip action={s.action_type} className="text-[11px] !px-2 !py-0.5" />
                     {/* 그림이 붙은 단계만 출처를 보여준다. 폴백 상태는 아래 후보 영역이

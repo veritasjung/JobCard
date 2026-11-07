@@ -189,3 +189,34 @@ describe("WorkerPage 지난 일 보기", () => {
     await screen.findByText("아직 받은 일이 없어요.");
   });
 });
+
+
+// 왜(Phase 0.2 라운드 3): 서버는 실명(현재 이름·삭제된 근로자 이름)이 든 문장을 Google TTS로 보내지 않고
+// tts_audio_url을 비워 둔다. 그때 근로자 화면이 실제로 기기의 브라우저 음성합성으로 읽어야 안내가 끊기지 않는다.
+describe("WorkerPage 음성 폴백", () => {
+  it("tts_audio_url이 없으면 단계 문장을 브라우저 음성합성(speechSynthesis)으로 읽는다", async () => {
+    const speak = vi.fn();
+    const cancel = vi.fn();
+    const utterances: { text: string; lang: string }[] = [];
+    class FakeUtterance {
+      text: string; lang = ""; rate = 1;
+      constructor(text: string) { this.text = text; utterances.push(this); }
+    }
+    vi.stubGlobal("SpeechSynthesisUtterance", FakeUtterance);
+    Object.defineProperty(window, "speechSynthesis", { value: { speak, cancel }, configurable: true });
+    const audio = vi.fn();
+    vi.stubGlobal("Audio", audio);
+    try {
+      await renderAndWait();
+      await waitFor(() => expect(speak).toHaveBeenCalled());
+      expect(utterances[0]).toMatchObject({ text: "상자를 옮기세요", lang: "ko-KR" });
+      speak.mockClear();
+      fireEvent.click(screen.getAllByText("🔊 다시 듣기")[0]);
+      expect(speak).toHaveBeenCalledTimes(1);
+      expect(audio).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      delete (window as unknown as { speechSynthesis?: unknown }).speechSynthesis;
+    }
+  });
+});

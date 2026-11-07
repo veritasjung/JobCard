@@ -13,6 +13,8 @@
 - (0004) MediaFile(사진·TTS 소유 레코드), Step.symbol_media_id/tts_media_id, Step.tts_audio_url 제거.
   파일은 단기 서명 URL로만 나간다(media.py). DB에는 URL이 아니라 media id와 상대 키만 둔다.
 - (0005) WorkerNameHistory(옛 표시 이름) — 이름을 바꾼 뒤에도 옛 실명을 가리기 위해.
+- (0006) DeletedNameKey(삭제한 근로자 이름 키의 HMAC 묘비), Task/Step.name_review_pending·Worker.note_review_pending
+  (글에 삭제된 근로자 이름이 남아 사업주 확인이 필요한 행 — 이름 없는 플래그).
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -84,6 +87,9 @@ class Worker(Base):
     # AI 처리 동의(WorkerConsent)가 살아 있을 때만 보낸다(main._sendable_note).
     note: Mapped[str] = mapped_column(Text, default="", server_default="")
     ai_note_allowed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # (0006) 메모에 삭제된 근로자 이름이 남아 있다(최종 게이트의 묘비 검사에 걸린다). 이 플래그가 켜진 메모는 AI로
+    # 보내지 않고(main._sendable_note), 사업주가 메모를 고치면 다시 계산한다. 이름 자체는 담지 않는다.
+    note_review_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
     employer: Mapped["Employer"] = relationship(back_populates="workers")
@@ -111,6 +117,10 @@ class Task(Base):
     work_environment: Mapped[str] = mapped_column(String, default="")
     # LLM이 생성한 canonical job. 직무 생성 시에만 사용되며, 이후에는 변경되지 않는다.
     job: Mapped[str] = mapped_column(String, default="")
+    # (0006) 직무 칸(title·raw_input·business_type·work_environment)에 삭제된 근로자 이름이 남아 있다. 근로자 삭제는
+    # 사업주 글을 고치지 않는다(예전 자동 치환이 낱말을 영구히 망가뜨렸다) — 대신 이 플래그로 사업주에게 알리고,
+    # 그동안 최종 게이트가 그 글이 든 AI 요청을 막는다. 사업주가 글을 고치면 다시 계산한다.
+    name_review_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
 
     # draft -> published -> archived
     status: Mapped[str] = mapped_column(String, default="draft")
@@ -139,6 +149,8 @@ class Step(Base):
     symbol_url: Mapped[str | None] = mapped_column(String, nullable=True)
     symbol_source: Mapped[str] = mapped_column(String, default="fallback")
     needs_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
+    # (0006) 단계 문장·검색어에 삭제된 근로자 이름이 남아 있다(Task.name_review_pending과 같은 뜻, 단계 단위).
+    name_review_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     # (0004) 사진·TTS는 소유 레코드(MediaFile)로 가리킨다. 응답 시점에 단기 서명 URL로 바꾼다(main._step_to_out).
     # 예전처럼 절대 URL을 저장하면 서버 주소가 바뀔 때 깨지고, URL만 알면 누구나 받을 수 있었다.
     symbol_media_id: Mapped[str | None] = mapped_column(ForeignKey("media_files.id"), nullable=True,
@@ -231,6 +243,29 @@ class WorkerNameHistory(Base):
     employer_id: Mapped[str] = mapped_column(ForeignKey("employers.id"), index=True)
     name: Mapped[str] = mapped_column(String)
     changed_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class DeletedNameKey(Base):
+    """삭제한 근로자 이름 키의 묘비(tombstone). 평문 이름은 담지 않는다.
+
+    왜: 근로자를 지우면 그 이름이 가리기·게이트 명단에서 빠져, 직무 글·다른 근로자 메모에 남은 이름(특히 '유리'·'하나'
+    같은 일반 낱말 이름)이 그 뒤의 AI 요청에 그대로 나갔다(5차 검증 라운드 3: 삭제 후 fail-open). 예전처럼 글을
+    '근로자'로 바꿔 지우면 낱말 경계를 넘어 사업주 글이 영구히 망가졌다. 그래서 삭제할 때 그 근로자의 모든 가림 키
+    (전체 이름·성 뺀 이름·이름 조각·옛 이름, 비교 사본 꼴)를 HMAC(JOBCARD_SECRET, "deleted-name:<사업주>:<키>")으로만
+    남기고, 최종 게이트(ai_gateway)가 보낼 글의 같은 길이 부분 문자열을 모두 해시해 대조한다(privacy.DeletedNames).
+    key_len은 대조할 부분 문자열 길이다(1이면 예전에 등록된 한 글자 이름 — 단독 낱말·조사 결합 자리만 본다).
+    JOBCARD_SECRET를 바꾸면 이 해시는 더 맞지 않는다(docs/security/secrets.md) — 접속 코드 해시와 같은 제약이다.
+    """
+    __tablename__ = "deleted_name_keys"
+    __table_args__ = (
+        # 같은 사업장에서 같은 키를 두 번 남기지 않는다(같은 이름의 근로자를 여러 번 지운 경우).
+        Index("ix_deleted_name_keys_employer_hmac", "employer_id", "key_hmac", unique=True),
+    )
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    employer_id: Mapped[str] = mapped_column(ForeignKey("employers.id"), index=True)
+    key_len: Mapped[int] = mapped_column(Integer)
+    key_hmac: Mapped[str] = mapped_column(String)  # hex 64자
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
 
 class AccessAuditLog(Base):

@@ -45,7 +45,10 @@ export interface Step {
   symbol_url: string | null;
   symbol_source: string;
   needs_fallback: boolean;
+  /** 없으면 근로자 화면이 브라우저 음성합성으로 읽는다(실명이 든 문장은 서버가 Google TTS로 보내지 않는다). */
   tts_audio_url: string | null;
+  /** 문장에 삭제된 근로자 이름이 남아 있다 — 이 단계의 AI 기능이 꺼져 있다. 문장을 고치면 풀린다. */
+  name_review?: boolean;
 }
 
 export interface Task {
@@ -53,7 +56,16 @@ export interface Task {
   title: string;
   status: string;
   steps: Step[];
+  /** 직무 칸이나 단계 어디든 삭제된 근로자 이름이 남아 있다(AI 기능이 꺼져 있다). */
+  name_review?: boolean;
+  /** 그중 직무 칸(제목·원문·업종·환경)에 남아 있다 — updateTask로 고친다. */
+  text_review?: boolean;
+  raw_input?: string;
+  business_type?: string;
+  work_environment?: string;
 }
+
+export type TaskFields = Partial<Pick<Task, "title" | "raw_input" | "business_type" | "work_environment">>;
 
 export interface TodayCard {
   assignment_id: string;
@@ -189,14 +201,17 @@ export interface Worker {
   personal_info_consent?: boolean;
   /** 이름이 일반 낱말("하나"·"보람" 등)과 같아 AI에 보낼 때 호칭이 붙은 경우("하나 씨")만 가릴 수 있다. */
   name_ambiguous?: boolean;
+  /** 메모에 삭제된 근로자 이름이 남아 있어 메모를 AI로 보내지 않는다. 메모를 고치면 풀린다. */
+  note_review?: boolean;
 }
 
-/** 근로자 삭제 응답. 직무 문장 속 이름은 사업주 데이터라 지우지 않으므로, 남은 직무를 알려 준다. */
+/** 근로자 삭제 응답. 직무 글·다른 근로자 메모는 사업주 데이터라 고치지 않으므로, 이름이 남은 곳을 알려 준다. */
 export interface DeleteWorkerResult {
   ok: boolean;
   /** false면 다른 화면이 DB를 읽는 중이라 디스크(WAL) 정리를 끝내지 못했다. 다음 정리 작업이 다시 한다. */
   wal_checkpointed?: boolean;
-  // needs_review: 이름이 일반 낱말과 같아(예: '하나') 자동으로 바꾸지 않은 자리가 있는 직무 — 사업주가 직접 고친다.
+  // needs_review: 삭제된 근로자 이름이 남아 있어 AI 기능이 꺼진 직무·메모 — 사업주가 고치면 다시 켜진다.
+  // (예전에는 서버가 이름을 '근로자'로 바꿨는데 낱말까지 망가뜨려 그만뒀다.)
   // 직무 항목은 task_id·title, 다른 근로자 메모 항목은 worker_id·field('note')를 가진다.
   name_mentions?: { task_id?: string; title?: string; worker_id?: string; field?: "note"; needs_review?: boolean }[];
 }
@@ -257,6 +272,9 @@ export const api = {
   coaching: (taskId: string, workerId?: string) =>
     req<Coaching>(`/api/dashboard/tasks/${taskId}/coaching${workerId ? `?worker_id=${workerId}` : ""}`),
   getTask: (id: string) => req<Task>(`/api/tasks/${id}`),
+  /** 직무 칸(제목·원문·업종·환경)을 고친다. 삭제된 근로자 이름을 지우면 꺼졌던 AI 기능이 다시 켜진다. */
+  updateTask: (id: string, patch: TaskFields) =>
+    req<Task>(`/api/tasks/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
   deleteTask: (id: string) => req<{ ok: boolean }>(`/api/tasks/${id}`, { method: "DELETE" }),
   updateStep: (
     taskId: string,

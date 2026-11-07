@@ -6,18 +6,30 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from textnorm import clean_display_name
+from textnorm import clean_display_name, name_core
 
 MAX_RAW_INPUT = 2000
 # 표시 이름 최소 글자 수(정규화 뒤). privacy.MIN_NAME_LEN과 같아야 한다 — 한 글자 이름은 거의 모든 문장에 걸려
 # AI로 보낼 글에서 가릴 수 없다(검증 지적: 한 글자 이름 근로자의 실명이 모든 경로로 나갔다).
 MIN_DISPLAY_NAME = 2
-DISPLAY_NAME_TOO_SHORT = "이름은 두 글자 이상으로 입력해 주세요. 한 글자 이름은 AI로 보낼 때 가릴 수 없어요."
+DISPLAY_NAME_TOO_SHORT = ("이름은 두 글자 이상으로 입력해 주세요(괄호·숫자·한 글자 영문 꼬리표·문장부호는 세지 않아요). "
+                          "한 글자 이름은 AI로 보낼 때 가릴 수 없어요.")
 
 
 def _normalized_display_name(v):
     """NFC·제어/보이지 않는 문자 제거·공백 정리 뒤의 이름. 저장된 이름이 정규화돼 있어야 가리기가 같은 글자를 찾는다."""
     return clean_display_name(v) if isinstance(v, str) else v
+
+
+def _check_name_core(v: str) -> str:
+    """이름의 핵심(괄호 안 설명·숫자·문장부호·한 글자 꼬리표를 뗀 가장 긴 글자 덩어리)이 두 글자 이상인지.
+
+    왜: 전체 길이만 세면 "민(주방)"·"민1"·"민 B"·"민."이 통과했고, 사람들이 부르는 "민"은 한 글자라 가리기·게이트
+    어디에도 걸리지 않고 AI로 나갔다(5차 검증 라운드 3).
+    """
+    if len(v) < MIN_DISPLAY_NAME or len(name_core(v)) < MIN_DISPLAY_NAME:
+        raise ValueError(DISPLAY_NAME_TOO_SHORT)
+    return v
 
 
 # --- 인증 ---
@@ -66,6 +78,18 @@ class StepUpdate(BaseModel):
     symbol_source: Literal["LOCAL_AAC", "fallback"] | None = None
 
 
+class TaskUpdate(BaseModel):
+    """직무 칸 수정. 보낸 필드만 바꾼다.
+
+    근로자를 지운 뒤 직무 글에 그 이름이 남으면 AI 기능이 꺼진다(최종 게이트). 사업주가 글을 고쳐 다시 켤 수 있게
+    제목·원문·업종·환경을 고치는 길을 둔다(예전에는 단계 문장만 고칠 수 있었다).
+    """
+    title: str | None = Field(default=None, max_length=200)
+    raw_input: str | None = Field(default=None, max_length=MAX_RAW_INPUT)
+    business_type: str | None = Field(default=None, max_length=100)
+    work_environment: str | None = Field(default=None, max_length=300)
+
+
 class StepCreate(BaseModel):
     # 사업주가 검토 화면에서 직접 추가하는 단계. 문장만 받고, 상징/TTS는 서버가 붙인다.
     sentence: str = Field(min_length=1, max_length=500)
@@ -107,10 +131,7 @@ class WorkerCreate(BaseModel):
     @field_validator("display_name")
     @classmethod
     def _display_name(cls, v: str) -> str:
-        v = _normalized_display_name(v)
-        if len(v) < MIN_DISPLAY_NAME:
-            raise ValueError(DISPLAY_NAME_TOO_SHORT)
-        return v
+        return _check_name_core(_normalized_display_name(v))
 
 
 class WorkerUpdate(BaseModel):
@@ -129,9 +150,7 @@ class WorkerUpdate(BaseModel):
         v = _normalized_display_name(v)
         if not v:
             return None  # 공백만 보낸 경우는 예전처럼 "바꾸지 않음"
-        if len(v) < MIN_DISPLAY_NAME:
-            raise ValueError(DISPLAY_NAME_TOO_SHORT)
-        return v
+        return _check_name_core(v)
 
 
 ConsentType = Literal["personal_info", "ai_processing"]
@@ -167,6 +186,8 @@ class StepOut(BaseModel):
     symbol_source: str
     needs_fallback: bool
     tts_audio_url: str | None
+    # 문장·검색어에 삭제된 근로자 이름이 남아 있다 — 이 단계가 든 AI 요청은 막히고 음성은 브라우저가 읽는다.
+    name_review: bool = False
 
 
 class TaskOut(BaseModel):
@@ -174,6 +195,13 @@ class TaskOut(BaseModel):
     title: str
     status: str
     steps: list[StepOut]
+    # 직무 칸이나 단계 어디든 삭제된 근로자 이름이 남아 있다(사업주 화면 안내용). 이름 자체는 담지 않는다.
+    name_review: bool = False
+    # 그중 직무 칸(제목·원문·업종·환경)에 남아 있다 — PATCH /api/tasks/{id}로 고친다.
+    text_review: bool = False
+    raw_input: str = ""
+    business_type: str = ""
+    work_environment: str = ""
 
 
 class TaskSummaryOut(BaseModel):
@@ -206,6 +234,8 @@ class WorkerOut(BaseModel):
     # 이름이 일반 낱말("하나"·"보람" 등)과 같아, AI에 보낼 때 호칭("하나 씨")이 붙은 경우만 가릴 수 있다.
     # 사업주 화면에 "직무 문장에는 이름 대신 '근로자'라고 써 달라"는 경고를 띄우는 데 쓴다.
     name_ambiguous: bool = False
+    # 메모에 삭제된 근로자 이름이 남아 있다. 고칠 때까지 메모는 AI로 보내지 않는다.
+    note_review: bool = False
 
 
 class WorkerWithCodeOut(WorkerOut):

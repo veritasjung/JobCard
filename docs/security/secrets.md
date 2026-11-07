@@ -102,6 +102,9 @@ compose에는 하위호환을 위해 `JOBCARD_SECRET: "${JOBCARD_SECRET:-}"` 줄
 ### JOBCARD_SECRET
 
 교체하면 ① 발급된 모든 로그인 토큰 ② 근로자 접속 코드 해시(HMAC) ③ 사진·TTS 서명 URL이 **모두 무효**가 된다.
+④ 삭제한 근로자 이름의 묘비(`deleted_name_keys`, HMAC)도 더는 맞지 않는다 — 평문이 없어 새 키로 다시 만들 수 없으므로,
+교체 뒤에는 직무 글·메모에 남은 **삭제된 근로자 이름을 게이트가 알아보지 못한다**. 교체 전에 근로자 관리·직무 검토 화면의
+"삭제된 근로자 이름이 남아 있어 AI 기능이 꺼져 있습니다" 안내가 뜬 글을 모두 고쳐 두어야 한다(docs/privacy/data-map.md).
 
 1. 공지 후 점검 시간에 새 값을 만든다:
    `python -c "import secrets; print(secrets.token_urlsafe(48))" > secrets/jobcard_secret.txt`

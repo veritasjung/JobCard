@@ -159,6 +159,23 @@ def media_signature(media_id: str, exp: int) -> str:
                           hashlib.sha256).digest())
 
 
+def deleted_name_hasher(employer_id: str):
+    """삭제한 근로자 이름 키의 묘비 해시 함수: key → HMAC-SHA256(JOBCARD_SECRET, "deleted-name:<사업주 id>:<접은 키>").
+
+    왜: 근로자를 지운 뒤에도 직무 글에 남은 그 이름이 AI로 나가지 않게 최종 게이트가 알아봐야 하지만, 이름을 평문으로
+    남기면 삭제(파기)가 아니다. 시크릿 HMAC만 남기면 DB만으로는 이름을 되돌릴 수 없고(사전 대입에도 시크릿이 필요),
+    사업주 id를 섞어 같은 이름이라도 사업장끼리 해시가 겹치지 않는다. "deleted-name:" 접두로 다른 HMAC 용도와 나눈다.
+    게이트는 글의 모든 부분 문자열마다 부르므로 시크릿·접두를 한 번만 준비한 닫힘 함수를 돌려준다(hmac.digest는 C 구현).
+    """
+    secret = _secret().encode("utf-8")
+    prefix = f"deleted-name:{employer_id}:".encode("utf-8")
+
+    def _digest(key: str) -> bytes:
+        return hmac.digest(secret, prefix + key.encode("utf-8"), "sha256")
+
+    return _digest
+
+
 def verify_token(token: str) -> dict | None:
     try:
         body, sig = token.split(".", 1)

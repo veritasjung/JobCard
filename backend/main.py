@@ -57,12 +57,10 @@ from database import checkpoint_wal, get_db
 from models import (Assignment, Employer, MediaFile, PerformanceLog, Step, Task, Worker, WorkerConsent,
                     WorkerNameHistory)
 from privacy import (
-    NameMatcher,
     Pseudonymizer,
-    employer_people,
     employer_pseudonymizer,
     name_key,
-    scrub_names_detail,
+    record_deleted_names,
     has_active_consent,
     is_ambiguous_name,
     policy_version,
@@ -96,6 +94,7 @@ from schemas import (
     TaskCreate,
     TaskOut,
     TaskSummaryOut,
+    TaskUpdate,
     TodayCardOut,
     TokenOut,
     WorkerCreate,
@@ -225,7 +224,7 @@ def _step_to_out(s: Step) -> StepOut:
         id=s.id, order=s.order_index, sentence=s.sentence,
         action_type=s.action_type, symbol_url=symbol_url,
         symbol_source=s.symbol_source, needs_fallback=s.needs_fallback,
-        tts_audio_url=tts_url,
+        tts_audio_url=tts_url, name_review=bool(s.name_review_pending),
     )
 
 
@@ -246,8 +245,49 @@ def _step_media_ids(steps) -> list[str]:
 
 
 def _task_out(task: Task) -> TaskOut:
+    text_review = bool(task.name_review_pending)
     return TaskOut(id=task.id, title=task.title, status=task.status,
-                   steps=[_step_to_out(s) for s in task.steps])
+                   steps=[_step_to_out(s) for s in task.steps],
+                   name_review=text_review or any(s.name_review_pending for s in task.steps),
+                   text_review=text_review, raw_input=task.raw_input or "",
+                   business_type=task.business_type or "", work_environment=task.work_environment or "")
+
+
+def _speech(masker: Pseudonymizer, text: str, employer_id: str) -> str | None:
+    """단계 문장의 음성 파일(상대 키). 실명(현재 이름·삭제된 이름)이 든 문장은 Google TTS로 보내지 않고 None을 돌려준다.
+
+    왜: 가리기는 AI 하네스 경로에만 있었고, 단계 문장은 실명 그대로 Google TTS(해외)로 나갔다(5차 검증 라운드 3).
+    TTS는 근로자가 들을 문장이라 별칭으로 바꿔 보낼 수 없다. 음성 파일이 없으면 근로자 화면이 브라우저 음성합성
+    (기기 안에서 읽음)으로 대신 읽는다(WorkerPage.playStep).
+    """
+    if not ai_gateway.speech_allowed(masker, text):
+        return None
+    return synthesize_tts(text, employer_id)
+
+
+def _task_fields(task: Task) -> dict:
+    return {"title": task.title or "", "raw_input": task.raw_input or "",
+            "business_type": task.business_type or "", "work_environment": task.work_environment or ""}
+
+
+def _refresh_task_review(task: Task, masker: Pseudonymizer) -> list[str]:
+    """직무와 단계의 '삭제된 근로자 이름이 남음' 플래그를 다시 계산한다. 떼어 낸 TTS media id들을 돌려준다(커밋 뒤 release).
+
+    판정은 최종 게이트와 같다(현재 명단으로 먼저 가린 뒤 묘비 대조 — Pseudonymizer.mentions_deleted).
+    - Task.job은 LLM이 지은 직무명(그림 검색의 약한 힌트)이라 사업주 글이 아니다. 삭제된 이름이 들어 있으면 비운다
+      (사업주가 고칠 길이 없고, 남겨 두면 그 직무의 모든 AI 요청이 막힌다).
+    - 이름이 남은 단계의 음성(mp3)에도 그 이름이 들어 있다. 소유 레코드를 떼어 호출한 쪽이 바로 지우게 한다.
+    """
+    if (task.job or "").strip() and masker.mentions_deleted(task.job):
+        task.job = ""
+    task.name_review_pending = masker.mentions_deleted(_task_fields(task))
+    stale: list[str] = []
+    for step in task.steps:
+        step.name_review_pending = masker.mentions_deleted([step.sentence or "", step.symbol_query or ""])
+        if step.name_review_pending and step.tts_media_id:
+            stale.append(step.tts_media_id)
+            step.tts_media_id = None
+    return stale
 
 
 def _owned_task(task_id: str, employer_id: str, db: Session) -> Task:
@@ -351,7 +391,8 @@ def _worker_out(w: Worker, ai_consent: bool = False, personal_info_consent: bool
                      access_code_hint=w.access_code_hint, access_code_length=w.access_code_length,
                      note=w.note or "", ai_note_allowed=bool(w.ai_note_allowed), ai_consent=ai_consent,
                      personal_info_consent=personal_info_consent,
-                     name_ambiguous=is_ambiguous_name(w.display_name))
+                     name_ambiguous=is_ambiguous_name(w.display_name),
+                     note_review=bool(w.note_review_pending))
 
 
 def _owned_worker(worker_id: str, employer_id: str, db: Session) -> Worker:
@@ -481,6 +522,8 @@ def update_worker(worker_id: str, payload: WorkerUpdate, request: Request,
         worker.display_name = payload.display_name
     if payload.note is not None:
         worker.note = payload.note.strip()
+        # 메모에 삭제된 근로자 이름이 남았는지 다시 본다. 고쳤으면 플래그가 풀려 메모가 다시 AI로 갈 수 있다.
+        worker.note_review_pending = employer_pseudonymizer(db, user["sub"]).mentions_deleted(worker.note)
     if payload.ai_note_allowed is not None:
         worker.ai_note_allowed = payload.ai_note_allowed
     record_access(db, request, user, "worker.update", worker.id, commit=False)
@@ -653,20 +696,22 @@ def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db
     secure_delete(database.py)로 지운 페이지를 0으로 덮고, 커밋 뒤 WAL을 체크포인트해 옛 프레임도 비운다.
     접근 감사 로그는 보존기간 동안 남기되 근로자 id만 담고 이름은 담지 않는다.
 
-    직무는 사업주 데이터라 지우지 않지만, 그 안에 적힌 이 근로자의 이름(현재·옛 이름, 띄어쓰기·유니코드 변형,
-    3음절 이상 성명은 성을 뺀 이름까지)은 "근로자"로 바꿔 지운다. 예전에는 이름이 남은 직무를 알려 주기만 해서,
-    삭제된 근로자의 실명이 뒤의 그림 후보 조회·단계 추가·코칭 요청에 실려 해외 LLM으로 나갔다(검증 지적).
-    바뀐 단계의 음성(mp3)에도 이름이 들어 있으므로 그 단계의 TTS 소유 레코드를 떼고, 다른 레코드가 같은 파일을
-    가리키지 않으면 파일도 바로 지운다(발행할 때 다시 만든다). 보통의 TTS 정리처럼 gc 유예시간을 기다리면
-    삭제된 근로자 이름이 든 음성이 그동안 디스크·백업에 남는다.
-    name_mentions는 이렇게 이름을 지운 직무 목록이다(사업주가 문장을 확인하게). 이름이 일반 낱말과 같아
-    ("하나", "수정") 자동으로 바꾸지 않은 자리가 있는 직무는 needs_review=true로 알린다 — 자동으로 바꾸면
-    "하나씩"이 "근로자씩"으로 되돌릴 수 없게 망가졌다(검증 지적). 그 글자는 사업주가 직접 고친다.
-    다른 근로자의 메모에 든 이름도 지우고 name_mentions에 {worker_id, field: "note"}로 알린다.
+    직무 글·다른 근로자 메모는 고치지 않는다. 예전에는 그 안의 이 근로자 이름을 "근로자"로 바꿨는데, 비교가 공백·
+    문장부호를 건너 부분 문자열로 맞추다 보니 낱말 경계를 넘어 사업주 글을 영구히 망가뜨렸고("컵도 현장" →
+    "컵근로자장"), 일반 낱말 이름('유리', '하나')은 건너뛰어 삭제 뒤 실명이 그대로 AI로 나갔다(5차 검증 라운드 3).
+    대신:
+    - 이 근로자의 모든 가림 키(전체 이름·성 뺀 이름·이름 조각·옛 이름)를 HMAC 묘비로만 남긴다(평문 없음,
+      privacy.record_deleted_names). 최종 게이트(ai_gateway)가 보낼 글을 이 묘비와 대조해 막는다.
+    - 이름이 남은 직무·단계·메모에 이름 없는 플래그(name_review_pending / note_review_pending)를 켜고 name_mentions로
+      알린다(needs_review=true). 사업주가 글을 고치면 플래그가 다시 계산된다. 그동안 그 글이 든 AI 기능은 꺼진다.
+    - 이름이 남은 단계의 음성(mp3)에도 이름이 들어 있으므로 TTS 소유 레코드를 떼고, 다른 레코드가 같은 파일을
+      가리키지 않으면 파일도 바로 지운다. 발행할 때 다시 만들려 해도 TTS 게이트가 막아 브라우저 음성으로 읽는다.
     WAL 체크포인트가 다른 연결의 읽기 때문에 끝나지 않으면 wal_checkpointed=false로 알린다(purge가 다시 한다).
     """
     worker = _owned_worker(worker_id, user["sub"], db)
-    name_mentions, stale_tts = _scrub_worker_names(db, user["sub"], worker_id)
+    names = [worker.display_name, *db.scalars(select(WorkerNameHistory.name).where(
+        WorkerNameHistory.worker_id == worker_id)).all()]
+    record_deleted_names(db, user["sub"], names)
     assignment_ids = [a.id for a in db.scalars(
         select(Assignment).where(Assignment.worker_id == worker_id)
     ).all()]
@@ -676,70 +721,40 @@ def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db
     db.execute(delete(WorkerConsent).where(WorkerConsent.worker_id == worker_id))
     db.execute(delete(WorkerNameHistory).where(WorkerNameHistory.worker_id == worker_id))
     db.delete(worker)
+    db.flush()
+    name_mentions, stale_tts = _flag_deleted_names(db, user["sub"])
     record_access(db, request, user, "worker.delete", worker_id, commit=False)
     db.commit()
     media.release(db, stale_tts, unlink_tts=True)
     checkpointed = checkpoint_wal(db)
     return {"ok": True, "wal_checkpointed": checkpointed, "name_mentions": name_mentions,
-            "names_scrubbed": True}
+            "names_scrubbed": False}
 
 
-def _scrub_worker_names(db: Session, employer_id: str, worker_id: str) -> tuple[list[dict], list[str]]:
-    """이 사업장 직무의 사람이 쓴 칸(title, raw_input, business_type, work_environment, job)과 단계
-    (sentence, symbol_query)에서 그 근로자의 이름을 "근로자"로 바꾼다. 커밋은 호출한 쪽이 한다.
+def _flag_deleted_names(db: Session, employer_id: str) -> tuple[list[dict], list[str]]:
+    """사업장의 직무·단계·근로자 메모에서 삭제된 근로자 이름이 남은 행에 플래그를 다시 매긴다. 커밋은 호출한 쪽이 한다.
 
-    삭제할 근로자의 이름만 따로 찾는다(privacy.scrub_names_detail) — 남은 근로자의 등록 이름 안에 통째로 든 자리는
-    두고, 일부만 겹친 자리는 겹친 범위 전체를 지운다. 일반 낱말과 같은 이름은 자동으로 바꾸지 않고 확인 필요로 돌린다.
-    남은 근로자의 메모(note)도 같은 규칙으로 지운다.
-    돌려주는 것: (이름을 지웠거나 확인이 필요한 직무·메모 목록, 이름이 든 문장이라 떼어 낸 TTS media id들 — 커밋 뒤 media.release)
-    직무 항목은 {task_id, title, needs_review}, 메모 항목은 {worker_id, field: "note", needs_review}다.
+    판정은 최종 게이트와 같다: 남은 근로자 명단으로 먼저 가린 뒤 묘비와 대조한다. 그래서 남은 근로자 이름 안에 든
+    자리("김민지" 속 삭제된 '민지')는 걸리지 않는다. 글은 바꾸지 않는다.
+    돌려주는 것: (확인이 필요한 직무·메모 목록, 이름이 든 단계라 떼어 낸 TTS media id들 — 커밋 뒤 media.release)
+    직무 항목은 {task_id, title, needs_review: true}, 메모 항목은 {worker_id, field: "note", needs_review: true}다.
     """
-    people = employer_people(db, employer_id)
-    matcher = NameMatcher(people)
-    labels = {i for i, (wid, _) in enumerate(people) if wid == worker_id}
-    if not labels:
-        return [], []
-    changed_tasks: list[tuple[Task, bool]] = []
+    masker = employer_pseudonymizer(db, employer_id)
+    mentions: list[dict] = []
     stale_tts: list[str] = []
     tasks = db.scalars(select(Task).where(Task.employer_id == employer_id).order_by(Task.created_at)).all()
     for task in tasks:
-        changed = False
-        needs_review = False
-        for field in ("title", "raw_input", "business_type", "work_environment", "job"):
-            value = getattr(task, field) or ""
-            new, review = scrub_names_detail(value, matcher, labels)
-            needs_review = needs_review or review
-            if new != value:
-                setattr(task, field, new)
-                changed = True
-        for step in task.steps:
-            sentence, review1 = scrub_names_detail(step.sentence or "", matcher, labels)
-            query, review2 = scrub_names_detail(step.symbol_query or "", matcher, labels)
-            needs_review = needs_review or review1 or review2
-            if query != (step.symbol_query or ""):
-                step.symbol_query = query
-                changed = True
-            if sentence != (step.sentence or ""):
-                step.sentence = sentence
-                if step.tts_media_id:
-                    stale_tts.append(step.tts_media_id)
-                step.tts_media_id = None
-                changed = True
-        if changed or needs_review:
-            changed_tasks.append((task, needs_review))
-    mentions = [{"task_id": t.id, "title": t.title, "needs_review": review} for t, review in changed_tasks]
-    # 같은 사업장 다른 근로자의 메모(Worker.note)도 지운다. 메모에는 "김민지와 같이 일하면 안정됨"처럼 동료 이름이
-    # 들어가기 쉽고, 삭제 뒤에는 그 이름이 가리기·게이트 명단에서 빠지므로 코칭·직무 생성의 worker_note로 실명이
-    # 그대로 나갔다(검증 지적: 삭제 후 fail-open). 메모를 바꾼 근로자는 worker_id로 알린다(이름은 응답에 넣지 않는다).
-    others = db.scalars(select(Worker).where(Worker.employer_id == employer_id, Worker.id != worker_id)
+        stale_tts.extend(_refresh_task_review(task, masker))
+        if task.name_review_pending or any(s.name_review_pending for s in task.steps):
+            mentions.append({"task_id": task.id, "title": task.title, "needs_review": True})
+    # 다른 근로자의 메모(Worker.note)에는 "김민지와 같이 일하면 안정됨"처럼 동료 이름이 들어가기 쉽다. 플래그가 켜진
+    # 메모는 AI로 보내지 않는다(_sendable_note). 메모 항목은 worker_id로 알린다(이름은 응답에 넣지 않는다).
+    others = db.scalars(select(Worker).where(Worker.employer_id == employer_id)
                         .order_by(Worker.created_at, Worker.id)).all()
     for other in others:
-        note = other.note or ""
-        new, review = scrub_names_detail(note, matcher, labels)
-        if new != note:
-            other.note = new
-        if new != note or review:
-            mentions.append({"worker_id": other.id, "field": "note", "needs_review": review})
+        other.note_review_pending = masker.mentions_deleted(other.note or "")
+        if other.note_review_pending:
+            mentions.append({"worker_id": other.id, "field": "note", "needs_review": True})
     return mentions, stale_tts
 
 
@@ -875,7 +890,12 @@ def _sendable_note(db: Session, worker: Worker | None, note: str | None) -> str:
         return ""
     if not has_active_consent(db, worker.id):
         return ""
-    return (note if note is not None and note.strip() else worker.note or "").strip()
+    if note is not None and note.strip():
+        return note.strip()
+    # 저장된 메모에 삭제된 근로자 이름이 남아 있으면(사업주 확인 전) 보내지 않는다. 메모만 빼고 나머지 AI 기능은 둔다.
+    if worker.note_review_pending:
+        return ""
+    return (worker.note or "").strip()
 
 
 @app.post("/api/tasks", response_model=TaskOut, status_code=201)
@@ -905,8 +925,12 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
     symbol_context = {k: v for k, v in context.items() if k != "worker_note"}
     try:
         decomposed = ai_gateway.decompose(masker, raw_masked, context)
-    except ai_gateway.PrivacyBlocked:
+    except ai_gateway.PrivacyBlocked as blocked:
         # 가리기가 놓친 실명이 게이트에 걸렸다. 분해에는 규칙 기반 대체가 없으므로 사업주에게 고쳐 달라고 한다.
+        if blocked.reason == "deleted-name":
+            raise HTTPException(status_code=422, detail=(
+                "직무 글에 삭제된 근로자 이름과 같은 글자가 있어 AI로 보내지 않았습니다. "
+                "그 글자를 빼거나 '근로자'라고 바꿔 다시 시도해 주세요."))
         raise HTTPException(status_code=422, detail=(
             "직무 글에 근로자 이름으로 보이는 글자가 있어 AI로 보내지 않았습니다. "
             "이름 대신 '근로자'라고 써서 다시 시도해 주세요."))
@@ -924,14 +948,17 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
         context["business_type"].strip()
     )
     steps = decomposed.get("steps", [])
+    # 단계 문장은 한 번에 되돌린다(unmask_obj). 문장마다 따로 되돌리면 별칭 개수가 가린 자리 수와 달라 자리 순서를
+    # 쓸 수 없었다(5차 검증 라운드 3) — 그래도 맞지 않으면 등록 이름에 가장 가까운 꼴로 되돌린다.
+    unmasked_sentences = masker.unmask_obj([str(st.get("sentence", "")) for st in steps])
 
-    def prepare(step: dict) -> dict:
+    def prepare(item: tuple[dict, str]) -> dict:
         """단계 하나의 그림·음성을 준비한다(네트워크 호출만 하고 DB는 건드리지 않는다).
 
         그림 검색(AI 하네스)에는 별칭이 든 문장을 그대로 쓰고, 저장·음성 합성에는 실명으로 되돌린 문장을 쓴다.
         """
+        step, sentence = item
         masked_sentence = step["sentence"]
-        sentence = masker.unmask(masked_sentence)
         action_type = step.get("action_type", "other")
 
         symbol_terms = (
@@ -968,7 +995,7 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
             "symbol_terms": masker.unmask_obj(symbol_terms),
             "sym": sym,
             # 파일만 만든다(상대 키). 소유 레코드는 아래 DB 단계에서 단계와 같은 트랜잭션으로 만든다.
-            "tts": synthesize_tts(sentence, user["sub"]),
+            "tts": _speech(masker, sentence, user["sub"]),
         }
 
     # 단계마다 그림 검색·음성 합성을 순서대로 하면 5~7단계 직무가 20~30초 걸렸다.
@@ -976,7 +1003,7 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
     # DB 쓰기는 네트워크 호출이 끝난 뒤에 한다 — SQLite는 쓰는 동안 다른 쓰기를 막는다.
     if steps:
         with ThreadPoolExecutor(max_workers=min(_STEP_WORKERS, len(steps))) as pool:
-            prepared = list(pool.map(prepare, steps))
+            prepared = list(pool.map(prepare, zip(steps, unmasked_sentences)))
     else:
         prepared = []
 
@@ -1011,7 +1038,35 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
             )
         )
 
+    db.flush()
+    db.refresh(task)
+    # 가린 뒤 게이트를 통과한 글이라 보통은 걸리지 않지만, LLM이 돌려준 제목·문장까지 같은 기준으로 표시해 둔다.
+    _refresh_task_review(task, masker)
     db.commit()
+    db.refresh(task)
+    return _task_out(task)
+
+
+@app.patch("/api/tasks/{task_id}", response_model=TaskOut)
+def update_task(task_id: str, payload: TaskUpdate, db: Session = Depends(get_db),
+                user: dict = Depends(require_employer)) -> TaskOut:
+    """직무 칸(제목·원문·업종·환경)을 고친다. 보낸 필드만 바꾼다.
+
+    근로자를 지운 뒤 이 칸에 그 이름이 남으면 그 직무의 AI 기능(그림 후보·단계 추가·코칭)이 꺼진다. 사업주가 글을
+    고칠 수 있게 하고, 고친 뒤 '삭제된 이름이 남음' 플래그를 다시 계산한다.
+    """
+    task = _owned_task(task_id, user["sub"], db)
+    for field in ("title", "raw_input", "business_type", "work_environment"):
+        value = getattr(payload, field)
+        if value is None:
+            continue
+        value = value.strip()
+        if field in ("title", "raw_input") and not value:
+            raise HTTPException(status_code=422, detail="제목과 직무 내용은 비워 둘 수 없습니다.")
+        setattr(task, field, value)
+    released = _refresh_task_review(task, employer_pseudonymizer(db, user["sub"]))
+    db.commit()
+    media.release(db, released, unlink_tts=True)
     db.refresh(task)
     return _task_out(task)
 
@@ -1077,7 +1132,8 @@ def add_step(task_id: str, payload: StepCreate, db: Session = Depends(get_db),
         symbol_url=sym.get("image_url"),
         symbol_source=sym.get("source", "fallback"),
         needs_fallback=sym.get("needs_fallback", True),
-        tts_media_id=_tts_media_id(db, user["sub"], synthesize_tts(sentence, user["sub"])),
+        tts_media_id=_tts_media_id(db, user["sub"], _speech(masker, sentence, user["sub"])),
+        name_review_pending=masker.mentions_deleted(sentence),
     ))
     db.commit()
     db.refresh(task)
@@ -1177,13 +1233,16 @@ def update_step(task_id: str, step_id: str, payload: StepUpdate,
             step.symbol_source = payload.symbol_source or "fallback"
         step.needs_fallback = False
     if payload.sentence is not None:
+        masker = employer_pseudonymizer(db, user["sub"])
         step.sentence = payload.sentence
         if step.tts_media_id:
             released.append(step.tts_media_id)
-        step.tts_media_id = _tts_media_id(db, user["sub"], synthesize_tts(payload.sentence, user["sub"]))
+        step.tts_media_id = _tts_media_id(db, user["sub"], _speech(masker, payload.sentence, user["sub"]))
         # 저장된 symbol_query는 옛 문장에 묶여 있다. 비우면 후보 조회가 새 문장에서
         # 검색어를 다시 뽑는다.
         step.symbol_query = ""
+        # 사업주가 문장을 고치면 '삭제된 근로자 이름이 남음' 플래그를 다시 계산한다(고쳤으면 풀린다).
+        step.name_review_pending = masker.mentions_deleted(step.sentence)
     # 확인과 커밋 사이에 다른 요청의 release()가 레코드를 지우지 못하게 커밋 직전에 같은 트랜잭션에서 잠근다
     # (media.claim). TTS 합성(네트워크 호출) 뒤에 잠그는 이유: SQLite 쓰기 잠금은 DB 전체라, 합성 동안 쥐고 있으면
     # 다른 모든 쓰기가 기다린다. 이미 지워졌으면 붙이지 않는다 — 400(남의 것)과 구분해 409로 다시 시도하게 한다.
@@ -1290,11 +1349,12 @@ def publish_task(task_id: str, db: Session = Depends(get_db),
                  user: dict = Depends(require_employer)) -> TaskOut:
     task = _owned_task(task_id, user["sub"], db)
     task.status = "published"
-    # 근로자 삭제 때 이름을 지운 단계는 음성이 비어 있다(delete_worker). 근로자 화면에 나가기 전에 다시 만든다.
-    # 실패하면 None 그대로 두고 근로자 화면이 브라우저 음성으로 읽는다.
+    # 음성이 비어 있는 단계(근로자 삭제로 떼어 냈거나 합성이 실패한 단계)는 근로자 화면에 나가기 전에 다시 만든다.
+    # 실명이 든 문장은 TTS 게이트가 막는다. 실패·차단이면 None 그대로 두고 근로자 화면이 브라우저 음성으로 읽는다.
+    masker = employer_pseudonymizer(db, user["sub"])
     for step in task.steps:
         if not step.tts_media_id and (step.sentence or "").strip():
-            step.tts_media_id = _tts_media_id(db, user["sub"], synthesize_tts(step.sentence, user["sub"]))
+            step.tts_media_id = _tts_media_id(db, user["sub"], _speech(masker, step.sentence, user["sub"]))
     db.commit()
     db.refresh(task)
     return _task_out(task)
@@ -1658,8 +1718,9 @@ def task_coaching(task_id: str, request: Request, worker_id: str | None = None,
     else:
         # 집계 코칭은 배정된 근로자 전원의 기록을 쓴다. 대시보드 집계와 같은 이유로 근로자마다 남긴다.
         record_access_for_workers(db, request, user, "coaching.view", included)
+    # 코칭 응답의 칸 순서는 입력과 무관하다 — 자리 순서로 되돌리지 않고 등록 이름에 가까운 꼴을 쓴다(ordered=False).
     raw = masker.unmask_obj(ai_gateway.coaching(masker, masked["title"], masked["steps"],
-                                                masked["context"], allow_llm=allow_llm))
+                                                masked["context"], allow_llm=allow_llm), ordered=False)
     suggestions = []
     for s in raw.get("suggestions", []):
         suggestions.append(CoachingSuggestionOut(

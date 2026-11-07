@@ -28,7 +28,7 @@ import ai_gateway
 from conftest import auth
 from database import SessionLocal
 import media
-from models import MediaFile, Step, Task, Worker, WorkerNameHistory
+from models import DeletedNameKey, MediaFile, Step, Task, Worker, WorkerNameHistory
 from privacy import Pseudonymizer, given_name_keys, name_key
 from test_privacy import (  # noqa: F401 - capture는 fixture로 쓴다
     _create_worker,
@@ -439,6 +439,8 @@ def test_renamed_worker_old_name_stays_masked(client, capture):
 
 
 def test_delete_scrubs_name_from_tasks_and_tts(client, capture, monkeypatch, tmp_path):
+    """근로자 삭제는 직무 글을 고치지 않는다(라운드 3: 자동 치환이 사업주 글을 영구히 망가뜨렸다). 대신 이름이 남은
+    직무를 needs_review로 알리고, 이름이 든 단계의 음성을 지우고, 뒤의 AI 요청·음성 합성은 묘비 게이트가 막는다."""
     import main
     monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path))
     synthesized = []
@@ -448,9 +450,9 @@ def test_delete_scrubs_name_from_tasks_and_tts(client, capture, monkeypatch, tmp
     token = _new_employer(client)
     w1 = _create_worker(client, token, "도해진")
     w2 = _create_worker(client, token, "박철수")
+    raw = "도해진 씨와 박철수 씨는 상자를 옮기세요. 해진아 쉬어."
     task = client.post("/api/tasks", json={
-        "raw_input": "도해진 씨와 박철수 씨는 상자를 옮기세요. 해진아 쉬어.",
-        "business_type": "해진네 카페", "work_environment": "도 해진 자리"}, headers=auth(token)).json()
+        "raw_input": raw, "business_type": "해진네 카페", "work_environment": "도 해진 자리"}, headers=auth(token)).json()
     other = client.post("/api/tasks", json={"raw_input": "박철수 씨는 컵을 닦으세요."}, headers=auth(token)).json()
     # 이름이 든 문장의 음성 파일이 있었다고 둔다.
     # (Phase 0.3 이후) 단계는 URL이 아니라 TTS 소유 레코드(MediaFile)를 가리킨다. 파일명은 다른 레코드가 쓰지 않는
@@ -468,24 +470,26 @@ def test_delete_scrubs_name_from_tasks_and_tts(client, capture, monkeypatch, tmp
     r = client.delete(f"/api/workers/{w1}", headers=auth(token))
     assert r.status_code == 200, r.text
     body = r.json()
-    assert [m["task_id"] for m in body["name_mentions"]] == [task["id"]]
-    assert "해진" not in json.dumps(body, ensure_ascii=False)
+    assert body["name_mentions"] == [{"task_id": task["id"], "title": task["title"], "needs_review": True}]
+    assert body["names_scrubbed"] is False
     with SessionLocal() as db:
         t = db.get(Task, task["id"])
-        assert t.raw_input == "근로자 씨와 박철수 씨는 상자를 옮기세요. 근로자아 쉬어."
-        assert t.business_type == "근로자네 카페" and t.work_environment == "근로자 자리"
-        assert "해진" not in t.title
+        assert t.raw_input == raw and t.name_review_pending is True
+        assert t.business_type == "해진네 카페" and t.work_environment == "도 해진 자리"
         s = db.get(Step, task["steps"][0]["id"])
-        assert s.sentence == "근로자 씨와 박철수 씨는 상자를 옮기세요." and s.symbol_query == "근로자,상자"
+        assert s.sentence == "도해진 씨와 박철수 씨는 상자를 옮기세요." and s.symbol_query == "도해진,상자"
+        assert s.name_review_pending is True
         assert s.tts_media_id is None
         # 떼어 낸 레코드도 남지 않는다(gc 유예시간을 기다리지 않고 바로 지운다).
         assert db.get(MediaFile, tts_media_id) is None
         # 이름이 없는 다른 직무는 그대로다.
         assert db.get(Task, other["id"]).raw_input == "박철수 씨는 컵을 닦으세요."
+        assert db.get(Task, other["id"]).name_review_pending is False
+        # 묘비에는 평문 이름이 없다(HMAC hex만).
+        assert all("해진" not in row.key_hmac for row in db.scalars(select(DeletedNameKey)).all())
     assert not mp3.exists()
-    assert "해진".encode("utf-8") not in _db_files_bytes()
 
-    # 뒤의 AI 요청에도 지운 이름이 없다(코칭은 다른 근로자 기준).
+    # 뒤의 AI 요청에도 지운 이름이 없다(코칭은 다른 근로자 기준). 이름이 든 문장은 음성도 만들지 않는다.
     synthesized.clear()
     _publish_assign_log(client, token, task["id"], w2)
     assert synthesized and all("해진" not in t for t in synthesized)  # 발행할 때 비운 음성을 다시 만든다
@@ -494,6 +498,8 @@ def test_delete_scrubs_name_from_tasks_and_tts(client, capture, monkeypatch, tmp
     client.get(f"/api/dashboard/tasks/{task['id']}/coaching?worker_id={w2}", headers=auth(token))
     for s in task["steps"]:
         client.get(f"/api/tasks/{task['id']}/steps/{s['id']}/symbol-candidates", headers=auth(token))
+    for s in other["steps"]:
+        client.get(f"/api/tasks/{other['id']}/steps/{s['id']}/symbol-candidates", headers=auth(token))
     assert capture.calls and "해진" not in fold(capture.dump())
 
 
@@ -529,9 +535,12 @@ def test_delete_scrub_keeps_other_workers_names(client, capture):
     w1 = _create_worker(client, token, "민지")
     _create_worker(client, token, "김민지")
     task = client.post("/api/tasks", json={"raw_input": "민지와 김민지는 컵을 닦아요."}, headers=auth(token)).json()
-    assert client.delete(f"/api/workers/{w1}", headers=auth(token)).status_code == 200
+    r = client.delete(f"/api/workers/{w1}", headers=auth(token))
+    assert r.status_code == 200
+    # 글은 그대로다. '민지'는 남은 근로자 김민지의 이름 조각으로 가려지므로 확인 필요로 보지 않는다.
+    assert r.json()["name_mentions"] == []
     with SessionLocal() as db:
-        assert db.get(Task, task["id"]).raw_input == "근로자와 김민지는 컵을 닦아요."
+        assert db.get(Task, task["id"]).raw_input == "민지와 김민지는 컵을 닦아요."
 
 
 @pytest.mark.parametrize("bad", ["민", " 민 ", "민​", "​민​", "A", "  ", "​"])
@@ -797,24 +806,27 @@ def test_drop_alias_pieces_keeps_ordinary_latin_terms():
 
 
 def test_delete_scrub_handles_overlaps_and_common_words():
+    """scrub_names_detail은 이제 글을 고치지 않는다(라운드 3). 확인 필요 여부는 최종 게이트와 같게 판정한다:
+    남은 근로자 명단으로 먼저 가린 뒤 삭제된 사람의 키가 남았는지 본다."""
     from privacy import NameMatcher, scrub_names_detail
-    # 남은 근로자 이름이 앞에서 겹쳐도 삭제된 이름을 지운다(겹친 범위 전체).
+    # 남은 근로자 이름이 겹쳐 그 자리가 가려지면 삭제된 이름 조각도 함께 가려진다 — AI로 나갈 것이 없다.
     m = NameMatcher([("keep", ["수민"]), ("del", ["민지"])])
-    assert scrub_names_detail("수민지 확인", m, {1}) == ("근로자 확인", False)
+    assert scrub_names_detail("수민지 확인", m, {1}) == ("수민지 확인", False)
     m = NameMatcher([("keep", ["지수"]), ("del", ["민지"])])
-    assert scrub_names_detail("민지수가 컵을", m, {1}) == ("근로자가 컵을", False)
-    # 남은 근로자의 이름 안에 통째로 들어 있으면 그 사람 이름이므로 둔다.
+    assert scrub_names_detail("민지수가 컵을", m, {1}) == ("민지수가 컵을", False)
+    # 남은 근로자의 이름 안에 통째로 들어 있으면 그 사람 이름으로 가린다.
     m = NameMatcher([("del", ["민지"]), ("keep", ["김민지"])])
-    assert scrub_names_detail("민지와 김민지는", m, {0}) == ("근로자와 김민지는", False)
-    # 일반 낱말과 같은 키는 자동으로 바꾸지 않고 확인 필요로 알린다.
+    assert scrub_names_detail("민지와 김민지는", m, {0}) == ("민지와 김민지는", False)
+    # 일반 낱말과 같은 키도 글을 바꾸지 않고 확인 필요로 알린다(AI로는 묘비 게이트가 막는다).
     m = NameMatcher([("del", ["김하나"]), ("keep", ["이수정"])])
     assert scrub_names_detail("컵을 하나씩 닦고 하나님께 감사", m, {0}) == ("컵을 하나씩 닦고 하나님께 감사", True)
-    assert scrub_names_detail("김하나 씨, 하나씩", m, {0}) == ("근로자 씨, 하나씩", True)
+    assert scrub_names_detail("김하나 씨, 하나씩", m, {0}) == ("김하나 씨, 하나씩", True)
     assert scrub_names_detail("이수정과 하나 둘 셋", m, {0}) == ("이수정과 하나 둘 셋", True)
-    # 변형(태그 문자·하이픈·NFD)도 지운다.
+    assert scrub_names_detail("이수정과 둘 셋", m, {0}) == ("이수정과 둘 셋", False)
+    # 변형(태그 문자·하이픈·NFD)도 알아본다.
     m = NameMatcher([("del", ["도해진"])])
-    assert scrub_names_detail("도\U000E0020해진, 도-해-진, " + unicodedata.normalize("NFD", "해진아"), m, {0})[0] == \
-        "근로자, 근로자, 근로자아"
+    text = "도\U000E0020해진, 도-해-진, " + unicodedata.normalize("NFD", "해진아")
+    assert scrub_names_detail(text, m, {0}) == (text, True)
 
 
 def test_delete_with_overlap_and_common_word_end_to_end(client, capture):
@@ -823,9 +835,10 @@ def test_delete_with_overlap_and_common_word_end_to_end(client, capture):
     _create_worker(client, token, "지수")
     t1 = client.post("/api/tasks", json={"raw_input": "민지수가 컵을 닦아요"}, headers=auth(token)).json()
     r = client.delete(f"/api/workers/{w_del}", headers=auth(token))
-    assert [m["task_id"] for m in r.json()["name_mentions"]] == [t1["id"]]
+    # 남은 '지수'로 가리면 삭제된 '민지'가 남지 않는다 — 글도 플래그도 그대로다.
+    assert r.json()["name_mentions"] == []
     with SessionLocal() as db:
-        assert "민지" not in db.get(Task, t1["id"]).raw_input
+        assert db.get(Task, t1["id"]).raw_input == "민지수가 컵을 닦아요"
 
     w_hana = _create_worker(client, token, "김하나")
     t2 = client.post("/api/tasks", json={"raw_input": "컵을 하나씩 닦고 김하나 씨는 쉬어요"}, headers=auth(token)).json()
@@ -833,7 +846,10 @@ def test_delete_with_overlap_and_common_word_end_to_end(client, capture):
     mention = next(m for m in r.json()["name_mentions"] if m["task_id"] == t2["id"])
     assert mention["needs_review"] is True
     with SessionLocal() as db:
-        assert db.get(Task, t2["id"]).raw_input == "컵을 하나씩 닦고 근로자 씨는 쉬어요"
+        assert db.get(Task, t2["id"]).raw_input == "컵을 하나씩 닦고 김하나 씨는 쉬어요"
+    capture.calls.clear()
+    client.get(f"/api/tasks/{t2['id']}/steps/{t2['steps'][0]['id']}/symbol-candidates", headers=auth(token))
+    assert "하나" not in fold(capture.dump())
 
 
 def test_invisible_and_punctuated_names_end_to_end(client, capture, monkeypatch):
@@ -941,15 +957,17 @@ def test_thirty_workers_collapsed_boundary_never_restores_another_worker():
 
 
 def test_delete_scrub_leaves_common_words_inside_other_words():
-    """라운드 2: 삭제 스크럽이 일반 낱말 속 이름까지 '근로자'로 바꿔 DB 원문이 영구히 망가졌다."""
+    """라운드 2: 삭제 스크럽이 일반 낱말 속 이름까지 '근로자'로 바꿔 DB 원문이 영구히 망가졌다. 라운드 3부터는 아예
+    고치지 않고 확인 필요(needs_review)만 알린다 — 일반 낱말 속 자리도 AI로는 묘비 게이트가 막는다."""
     from privacy import NameMatcher, scrub_names_detail
     m = NameMatcher([("del", ["김하나"]), ("del2", ["수정"]), ("del3", ["보람"])])
     for text in ["컵을 하나씩 닦고 수정할 곳을 확인.", "컵 하나를", "하나둘", "이하나 고객", "보람찬 하루", "하날 봐"]:
         assert scrub_names_detail(text, m, {0, 1, 2}) == (text, True), text
-    assert scrub_names_detail("하나 씨가 왔다", m, {0}) == ("근로자 씨가 왔다", False)
-    assert scrub_names_detail("수정님 확인", m, {1}) == ("근로자님 확인", False)
-    assert scrub_names_detail("김하나가 왔다", m, {0}) == ("근로자가 왔다", False)
-    # 옛 이름이 남은 근로자의 현재 이름과 같으면 남은 사람 이름이므로 지우지 않는다.
+    assert scrub_names_detail("하나 씨가 왔다", m, {0}) == ("하나 씨가 왔다", True)
+    assert scrub_names_detail("수정님 확인", m, {1}) == ("수정님 확인", True)
+    assert scrub_names_detail("김하나가 왔다", m, {0}) == ("김하나가 왔다", True)
+    assert scrub_names_detail("컵을 닦는다", m, {0, 1, 2}) == ("컵을 닦는다", False)
+    # 옛 이름이 남은 근로자의 현재 이름과 같으면 남은 사람 이름이므로 확인 필요가 아니다.
     m = NameMatcher([("a", ["박서연", "김민지"]), ("b", ["김민지"])])
     assert scrub_names_detail("김민지가 컵을 닦는다.", m, {0}) == ("김민지가 컵을 닦는다.", False)
 
@@ -968,16 +986,17 @@ def test_delete_scrubs_deleted_name_from_other_workers_notes(client, capture):
     for target in (gone, gone2):
         r = client.delete(f"/api/workers/{target}", headers=auth(token))
         assert r.status_code == 200, r.text
-        assert {"worker_id": wid, "field": "note", "needs_review": False} in r.json()["name_mentions"]
+        assert {"worker_id": wid, "field": "note", "needs_review": True} in r.json()["name_mentions"]
+    # 라운드 3: 메모는 고치지 않는다. 플래그가 켜진 메모는 고칠 때까지 AI로 보내지 않는다.
     with SessionLocal() as db:
-        note = db.get(Worker, wid).note
-    assert "민지" not in note and "John" not in note and "Smith" not in note, note
+        assert db.get(Worker, wid).note == "김민지와 같이 일하면 안정됨. John Smith와 민지 씨도"
+        assert db.get(Worker, wid).note_review_pending is True
     capture.calls.clear()
     client.get(f"/api/dashboard/tasks/{task['id']}/coaching?worker_id={wid}", headers=auth(token))
     r = client.post("/api/tasks", json={"raw_input": "컵을 닦아요", "worker_id": wid}, headers=auth(token))
     assert r.status_code == 201, r.text
     notes = [c[1]["context"].get("worker_note") for c in capture.calls if c[0] in ("coaching", "decompose")]
-    assert len(notes) == 2 and all(n for n in notes), notes
+    assert len(notes) == 2 and not any(notes), notes
     sent = fold(capture.dump())
     for piece in ("민지", "john", "smith"):
         assert piece not in sent, piece
@@ -1014,3 +1033,366 @@ def test_llm_job_with_alias_is_stored_unmasked(client, capture, monkeypatch):
     # 그림 검색 힌트(AI로 감)에는 별칭 꼴로 간다.
     hints = [c[1]["context"].get("job_hint") for c in capture.calls if c[0] == "map_symbols"]
     assert hints and all(h == "근로자 A 담당 카페" for h in hints), hints
+
+
+# --- 7. 5차 검증 라운드 3 회귀 ---------------------------------------------------------------
+#
+# 라운드 3에서 나온 것: (1) 삭제 스크럽이 일반 낱말 이름("유리", "하나")은 그대로 두고 명단에서만 빼서 삭제 뒤
+# AI 경로로 실명이 나갔고(fail-open), (2) 반대로 일반 낱말이 아닌 이름은 낱말 경계를 넘어 지워 사업주 글이 영구히
+# 망가졌다("컵도 현장" → "컵근로자장"). 그래서 삭제 때 글은 고치지 않고, 이름 키를 HMAC 묘비로만 남겨 최종 게이트가
+# 막게 했다. 그 밖에 글자 사이 Lo/Lm 구분자·키릴/그리스 유사 문자, 한 글자 핵심 이름, '근로자' 속 이름 조각,
+# 사업주 별칭 'Z' 앞부분, 순서가 바뀐 응답의 되돌리기, Google TTS로 나가던 실명.
+
+from privacy import DeletedNames  # noqa: E402
+
+
+def _r3_setup(client, capture, deleted_name, common):
+    token = _new_employer(client)
+    gone = _create_worker(client, token, deleted_name)
+    keep = _create_worker(client, token, "박서준")
+    _grant(client, token, keep)
+    assert client.patch(f"/api/workers/{keep}", json={"note": f"{common}한테 물어보면 됨", "ai_note_allowed": True},
+                        headers=auth(token)).status_code == 200
+    r = client.post("/api/tasks", json={"raw_input": f"{common}한테 컵을 받아요. {common}가 확인해요.",
+                                        "business_type": "카페"}, headers=auth(token))
+    assert r.status_code == 201, r.text
+    return token, gone, keep, r.json()
+
+
+@pytest.mark.parametrize("deleted_name,common", [
+    ("최유리", "유리"), ("정하나", "하나"), ("이지원", "지원"), ("박민주", "민주"), ("김수정", "수정"), ("하늘", "하늘"),
+])
+def test_deleting_common_word_name_keeps_text_flags_review_and_blocks_ai(client, capture, deleted_name, common):
+    """라운드 3(major, d2.py·n1_delete_common.py): 삭제 뒤 일반 낱말 이름이 직무 글·다른 근로자 메모에 남아
+    그림 후보·단계 추가·코칭·직무 생성(worker_note)으로 그대로 나갔다."""
+    token, gone, keep, task = _r3_setup(client, capture, deleted_name, common)
+    assert common not in fold(capture.dump())  # 삭제 전에는 가려서 보냈다
+    r = client.delete(f"/api/workers/{gone}", headers=auth(token))
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert {"task_id": task["id"], "title": task["title"], "needs_review": True} in body["name_mentions"]
+    assert {"worker_id": keep, "field": "note", "needs_review": True} in body["name_mentions"]
+    # 글은 한 글자도 바꾸지 않는다.
+    with SessionLocal() as db:
+        t = db.get(Task, task["id"])
+        assert t.raw_input == f"{common}한테 컵을 받아요. {common}가 확인해요."
+        assert [s.sentence for s in t.steps] == [s["sentence"] for s in task["steps"]]
+        assert db.get(Worker, keep).note == f"{common}한테 물어보면 됨"
+        # 이름은 평문 없이 HMAC 묘비로만 남는다.
+        rows = db.scalars(select(DeletedNameKey).where(DeletedNameKey.employer_id == t.employer_id)).all()
+        assert rows and all(len(row.key_hmac) == 64 and common not in row.key_hmac for row in rows)
+    got = client.get(f"/api/tasks/{task['id']}", headers=auth(token)).json()
+    assert got["name_review"] is True and got["steps"][0]["name_review"] is True
+    workers = client.get("/api/workers", headers=auth(token)).json()
+    assert next(w for w in workers if w["id"] == keep)["note_review"] is True
+
+    capture.calls.clear()
+    client.get(f"/api/tasks/{task['id']}/steps/{task['steps'][0]['id']}/symbol-candidates", headers=auth(token))
+    client.post(f"/api/tasks/{task['id']}/steps", json={"sentence": "컵을 닦아요"}, headers=auth(token))
+    _publish_assign_log(client, token, task["id"], keep)
+    client.get(f"/api/dashboard/tasks/{task['id']}/coaching?worker_id={keep}", headers=auth(token))
+    r = client.post("/api/tasks", json={"raw_input": "컵을 닦아요", "worker_id": keep}, headers=auth(token))
+    assert r.status_code == 201, r.text
+    assert common not in fold(capture.dump()), capture.dump()[:500]
+    # 메모가 묶인 근로자의 직무 생성은 막지 않고 메모만 빼고 보낸다.
+    assert any(k == "decompose" for k, _ in capture.calls)
+
+
+def test_delete_never_rewrites_employer_text(client, capture):
+    """라운드 3(major, e2e_del.py·t3.py·t5.py): 삭제 스크럽이 낱말 경계를 넘어 '컵도 현장'→'컵근로자장',
+    'Maximum'→'근로자imum', '영수증'→'근로자증'처럼 DB의 사업주 글을 영구히 망가뜨렸다."""
+    token = _new_employer(client)
+    a = _create_worker(client, token, "김도현")
+    _create_worker(client, token, "박지수")
+    c = _create_worker(client, token, "Max Lee")
+    d = _create_worker(client, token, "이수정")
+    e = _create_worker(client, token, "Ann Lee")
+    raw = "컵도 현장에서 닦아요. Maximum 3개. 수건은 민지 수건. 이 수정 사항을 반영해요. Annual planning. 영수증"
+    task = client.post("/api/tasks", json={"raw_input": raw}, headers=auth(token)).json()
+    sentences = [s["sentence"] for s in task["steps"]]
+    for w in (a, c, d, e):
+        assert client.delete(f"/api/workers/{w}", headers=auth(token)).status_code == 200
+        with SessionLocal() as db:
+            t = db.get(Task, task["id"])
+            assert t.raw_input == raw and [s.sentence for s in t.steps] == sentences
+    assert client.get(f"/api/tasks/{task['id']}", headers=auth(token)).json()["name_review"] is True
+
+
+def test_review_flag_clears_when_employer_fixes_text(client, capture):
+    token, gone, keep, task = _r3_setup(client, capture, "최유리", "유리")
+    assert client.delete(f"/api/workers/{gone}", headers=auth(token)).status_code == 200
+    step = task["steps"][0]
+    r = client.patch(f"/api/tasks/{task['id']}/steps/{step['id']}", json={"sentence": "유리한테서 컵을 받아요."},
+                     headers=auth(token))
+    assert r.status_code == 200 and r.json()["name_review"] is True  # 아직 이름이 남아 있다
+    r = client.patch(f"/api/tasks/{task['id']}/steps/{step['id']}", json={"sentence": "동료에게 컵을 받아요."},
+                     headers=auth(token))
+    assert r.json()["name_review"] is False
+    got = client.get(f"/api/tasks/{task['id']}", headers=auth(token)).json()
+    assert got["name_review"] is True and got["text_review"] is True  # 원문에는 남아 있다
+    r = client.patch(f"/api/tasks/{task['id']}", json={"raw_input": "동료에게 컵을 받아요. 동료가 확인해요.",
+                                                       "title": "컵 받기"}, headers=auth(token))
+    assert r.status_code == 200, r.text
+    assert r.json()["text_review"] is False and r.json()["raw_input"].startswith("동료에게")
+    assert r.json()["name_review"] is False  # 남은 단계는 이름이 없다
+    r = client.patch(f"/api/workers/{keep}", json={"note": "동료에게 물어보면 됨"}, headers=auth(token))
+    assert r.json()["note_review"] is False
+    capture.calls.clear()
+    client.get(f"/api/tasks/{task['id']}/steps/{step['id']}/symbol-candidates", headers=auth(token))
+    assert [k for k, _ in capture.calls] == ["map_symbols"]  # 고친 뒤에는 AI 기능이 돌아온다
+
+
+def test_deleted_name_gate_blocks_with_name_free_log(client, capture, caplog):
+    token, gone, keep, task = _r3_setup(client, capture, "최유리", "유리")
+    assert client.delete(f"/api/workers/{gone}", headers=auth(token)).status_code == 200
+    capture.calls.clear()
+    with caplog.at_level(logging.WARNING, logger="jobcard.ai_gateway"):
+        r = client.post("/api/tasks", json={"raw_input": "유리가 컵을 닦아요"}, headers=auth(token))
+    assert r.status_code == 422 and "삭제된 근로자" in r.json()["detail"]
+    assert capture.calls == []
+    logs = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "deleted-name gate" in logs and "유리" not in logs and gone not in logs
+    # 새로 같은 이름을 등록하면 그 사람 이름으로 가려 보낸다(묘비보다 현재 명단이 먼저다).
+    _create_worker(client, token, "최유리")
+    r = client.post("/api/tasks", json={"raw_input": "유리가 컵을 닦아요"}, headers=auth(token))
+    assert r.status_code == 201 and "유리" not in fold(capture.dump())
+
+
+def test_deleted_name_keys_cover_parts_old_names_and_are_per_employer():
+    a = DeletedNames.from_names("emp-a", ["김민지", "박서연", "John Smith"])
+    b = DeletedNames.from_names("emp-b", ["김민지"])
+    assert not (a.hashes & b.hashes)  # 사업장마다 HMAC이 다르다
+    for text in ("민지야", "서연씨", "smith홀", "JOHN", "민진 와", "김 민 지"):
+        assert a.hit({"x": text}), text
+    for text in ("컵을 닦아요", "Jo hn"):  # 'Jo hn'은 공백을 빼면 john이라 막는다(fail-closed)
+        assert a.hit(text) is (text == "Jo hn"), text
+    # '근로자' 낱말 안의 글자는 보지 않는다(이름이 '로자'·'근로'여도 '근로자'는 막지 않는다).
+    r = DeletedNames.from_names("emp-c", ["로자", "근로"])
+    assert not r.hit("근로자 휴게실을 닦아요") and r.hit("로자 씨가 와요")
+
+
+def test_deleted_name_gate_is_fast_enough():
+    names = [f"{s}{g}" for s in "김이박최정강조윤장임" for g in ("민지", "서연", "하늘보람", "도윤")] + \
+            ["Alexander Hamilton", "Maria Garcia Lopez", "남궁민수", "Nguyen Van An"]
+    tomb = DeletedNames.from_names("emp-perf", names)
+    assert len(tomb.lens) >= 5
+    filler = ("컵을 닦고 상자를 옮긴 뒤 수량을 확인해요. 바닥을 쓸고 의자를 정리해요. " * 80)[:4000]
+    payload = {"raw_input": filler, "context": {"a": filler + "1", "b": filler[:2000]},
+               "steps": [filler[:500] + str(i) for i in range(10)]}
+    import time
+    started = time.perf_counter()
+    assert tomb.hit(payload) is False
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.5, elapsed
+    assert tomb.hit({"x": filler + "하늘보람이"}) is True
+
+
+@pytest.mark.parametrize("text", [
+    "김ㆍ민ㆍ지가 컵을 닦는다", "김ㅡ민ㅡ지가 컵을", "김ー민ー지가 컵", "김ｰ민ｰ지가 컵", "김ᆞ민ᆞ지가",
+    "김ꞏ민ꞏ지", "김ˑ민ˑ지", "Jоhn Smіth이 컵을", "Jοhn이 컵", "Јohn 씨",
+    "JОНN이", "Smithе", "Ѕmith",
+])
+def test_letter_separators_and_homoglyphs_are_masked(text):
+    """라운드 3(major, n2_seps.py): 글자 사이 Lo/Lm 구분자(ㆍ U+318D, ㅡ U+3161, ー U+30FC …)와 키릴·그리스 유사
+    문자("Jоhn")가 가리기와 게이트를 함께 빠져나갔다."""
+    p = Pseudonymizer([("w1", ["김민지"]), ("w2", ["John Smith"])])
+    assert p.leaked_workers({"x": text}) is not None, text
+    out = p.mask(text)
+    assert p.leaked_workers(out) is None, out
+    assert "근로자 A" in out or "근로자 B" in out
+
+
+def test_letter_separators_end_to_end(client, capture):
+    token = _new_employer(client)
+    _create_worker(client, token, "김민지")
+    _create_worker(client, token, "John Smith")
+    for text in ("김ㆍ민ㆍ지가 컵을 닦는다", "Jоhn Smіth이 컵을 닦는다", "Jοhn이 컵"):
+        capture.calls.clear()
+        r = client.post("/api/tasks", json={"raw_input": text}, headers=auth(token))
+        assert r.status_code == 201, r.text
+        sent = capture.calls[0][1]["raw_input"]
+        assert "근로자 A" in sent or "근로자 B" in sent, sent
+
+
+@pytest.mark.parametrize("bad", ["민(주방)", "민1", "민 B", "민.", "A B", "민 (주방)", "(민)", "민-2", "민 J"])
+def test_one_char_core_names_are_rejected(client, bad):
+    """라운드 3(major, n6_onechar.py): 괄호·숫자·한 글자 라틴 꼬리표·문장부호를 센 길이로 두 글자 검사를 통과해,
+    핵심이 한 글자인 이름("민")이 가리기·게이트 어디에도 걸리지 않았다."""
+    token = _new_employer(client)
+    r = client.post("/api/workers", json={"display_name": bad}, headers=auth(token))
+    assert r.status_code == 422, (bad, r.text)
+    assert "두 글자 이상" in r.text
+    wid = _create_worker(client, token, "김민지")
+    r = client.patch(f"/api/workers/{wid}", json={"display_name": bad}, headers=auth(token))
+    assert r.status_code == 422 and "두 글자 이상" in r.text
+
+
+@pytest.mark.parametrize("ok", ["Li.", "Li", "김민지(주방)", "민지 B", "Kim 민", "O'Neil", "이수"])
+def test_two_char_core_names_are_accepted(client, ok):
+    token = _new_employer(client)
+    r = client.post("/api/workers", json={"display_name": ok}, headers=auth(token))
+    assert r.status_code == 201, (ok, r.text)
+
+
+@pytest.mark.parametrize("legacy", ["민(주방)", "민1", "민 B", "민.", "민"])
+@pytest.mark.parametrize("text,leaks", [
+    ("민이 컵을 닦는다", True), ("민 씨가 컵을 닦는다", True), ("민아 와", True), ("민한테 줘", True),
+    ("민씨가 와", True), ("(민) 확인", True), ("민원 처리를 해요", False), ("시민 공원", False), ("민속촌", False),
+])
+def test_legacy_one_char_core_names_block_alone_and_with_particles(legacy, text, leaks):
+    """예전에 등록된 한 글자 핵심 이름은 단독 낱말이거나 조사·호칭이 붙은 자리를 가리고 게이트가 막는다."""
+    p = Pseudonymizer([("w1", [legacy]), ("w2", ["박철수"])])
+    assert (p.leaked_workers({"x": text}) is not None) is leaks, (legacy, text)
+    out = p.mask(text)
+    assert p.leaked_workers(out) is None, out
+    if leaks:
+        assert "근로자 A" in out
+    else:
+        assert out == text
+
+
+def test_legacy_one_char_core_name_end_to_end(client, capture):
+    token = _new_employer(client)
+    wid = _create_worker(client, token, "김민지")
+    with SessionLocal() as db:
+        db.get(Worker, wid).display_name = "민(주방)"  # 검증이 생기기 전에 저장된 이름
+        db.commit()
+    assert client.get("/api/workers", headers=auth(token)).json()[0]["name_ambiguous"] is True
+    for text in ("민이 컵을 닦는다", "민 씨가 컵을 닦는다"):
+        capture.calls.clear()
+        r = client.post("/api/tasks", json={"raw_input": text + ". 끝"}, headers=auth(token))
+        assert r.status_code == 201, r.text
+        assert capture.calls[0][1]["raw_input"].startswith("근로자 A"), capture.calls[0][1]
+
+
+def test_name_inside_generic_word_worker_is_not_masked(client, capture, monkeypatch):
+    """라운드 3(minor, n7_roza.py): 이름이 '로자'면 일반 낱말 '근로자'가 '근근로자 A'로 망가져 LLM에 갔고, LLM이 돌려준
+    '근로자 휴게실'을 게이트가 막아 모든 단계가 폴백 그림이 됐다."""
+    p = Pseudonymizer([("w1", ["로자"]), ("w2", ["근로"])])
+    assert p.mask("근로자 휴게실을 닦는다") == "근로자 휴게실을 닦는다"
+    assert p.leaked_workers("근로자 휴게실") is None
+    assert p.mask("로자 씨가 근로자 휴게실을").startswith("근로자 A 씨가 근로자 휴게실")
+    assert p.leaked_workers("근로 시간") is not None  # '근로자' 밖의 '근로'는 이름으로 본다(fail-closed)
+
+    def dec(raw_input, context=None):
+        capture.calls.append(("decompose", {"raw_input": raw_input, "context": context}))
+        return {"task_title": "청소", "job": "", "steps": [
+            {"order": 1, "sentence": "근로자 휴게실을 닦아요.", "action_type": "move", "symbol_query": ["휴게실"],
+             "keywords": []}]}
+    monkeypatch.setattr(ai_client, "decompose", dec)
+    token = _new_employer(client)
+    _create_worker(client, token, "로자")
+    r = client.post("/api/tasks", json={"raw_input": "근로자 휴게실을 닦는다"}, headers=auth(token))
+    assert r.status_code == 201, r.text
+    assert capture.calls[0][1]["raw_input"] == "근로자 휴게실을 닦는다"
+    assert "map_symbols" in [k for k, _ in capture.calls]  # 게이트가 막지 않았다
+    assert r.json()["steps"][0]["sentence"] == "근로자 휴게실을 닦아요."
+
+
+def test_owner_alias_prefix_is_never_restored_to_a_worker():
+    """라운드 3(major, t4.py): 사업주가 쓴 '근로자 Z A조'를 LLM이 '근로자 ZA조'로 붙이면 별칭 ZA를 받은 26번째 근로자
+    실명으로 되돌아갔다."""
+    sur = "김이박최정강조윤장임한오서신권황안송류홍전고문양손배백허"
+    names = [s + "도윤" for s in sur][:30]
+    p = Pseudonymizer(names)
+    m = p.mask_obj({"a": "근로자 Z A조는 쉬고 " + ", ".join(names)})
+    for variant in ("근로자 ZA조", "근로자 zA조", "근로자 ＺA조"):
+        out = p.unmask_obj({"a": m["a"].replace("근로자 Z A조", variant)})["a"]
+        # 사업주 글은 그대로이고, 앞 25명은 자기 이름으로 돌아온다.
+        assert out.startswith(variant + "는 쉬고 " + ", ".join(names[:25]) + ", "), out
+        # 'Z…' 별칭(26번째부터)은 사업주 글 'Z'로 시작해 어느 쪽인지 알 수 없으므로 되돌리지 않는다 — 별칭 꼴로 남을
+        # 뿐 다른 근로자 실명으로 바뀌지 않는다.
+        tail = out.split("는 쉬고 ", 1)[1].split(", ")[25:]
+        assert all(piece.startswith("근로자 Z") for piece in tail), tail
+
+
+def test_unordered_unmask_uses_registered_form():
+    """라운드 3(minor, t2.py): 문장별 unmask·칸 순서가 바뀐 응답에서 같은 사람의 다른 꼴(띄어쓰기)로 되돌렸다."""
+    p = Pseudonymizer(["김민지"])
+    masked = p.mask("김 민지 씨가 컵을 들고, 김민지가 닦아요")
+    assert masked == "근로자 A 씨가 컵을 들고, 근로자 A가 닦아요"
+    assert p.unmask(masked) == "김 민지 씨가 컵을 들고, 김민지가 닦아요"  # 같은 글 그대로면 자리마다 되돌린다
+    assert p.unmask("근로자 A가 닦아요") == "김민지가 닦아요"
+    q = Pseudonymizer(["김민지"])
+    m = q.mask_obj({"a": "김 민 지 씨가 컵을", "b": "김민지가 닦아요"})
+    swapped = {"a": m["b"], "b": m["a"]}
+    # 칸 순서가 바뀌어도 별칭 앞뒤 글로 자리를 알아봐 각 자리의 원래 꼴로 되돌린다.
+    assert q.unmask_obj(swapped, ordered=False) == {"a": "김민지가 닦아요", "b": "김 민 지 씨가 컵을"}
+    assert q.unmask_obj(swapped) == {"a": "김민지가 닦아요", "b": "김 민 지 씨가 컵을"}
+    # LLM이 문장을 새로 써 앞뒤 글로도 알 수 없으면 등록 이름에 가장 가까운 꼴을 쓴다.
+    assert q.unmask_obj({"a": "근로자 A에게 묻기"}, ordered=False) == {"a": "김민지에게 묻기"}
+
+
+def test_tts_gate_keeps_names_away_from_google(client, capture, monkeypatch, tmp_path):
+    """라운드 3: Google TTS에는 실명이 든 문장이 그대로 갔다. 현재 이름·삭제된 이름이 있으면 합성하지 않고
+    (tts_audio_url 없음) 근로자 화면이 브라우저 음성합성으로 읽는다."""
+    import main
+    import tts
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path))
+    tts._reset_state()
+    sent_to_google = []
+
+    def fake_google(text, out_path):
+        sent_to_google.append(text)
+        out_path.write_bytes(b"mp3")
+    monkeypatch.setattr(tts, "_synthesize_google", fake_google)
+    monkeypatch.setattr(main, "synthesize_tts", tts.synthesize_tts)
+    token = _new_employer(client)
+    _create_worker(client, token, "김민지")
+    gone = _create_worker(client, token, "최유리")
+    r = client.post("/api/tasks", json={"raw_input": "김민지가 상자를 옮긴다"}, headers=auth(token))
+    assert r.status_code == 201, r.text
+    task = r.json()
+    assert task["steps"][0]["tts_audio_url"] is None and task["steps"][1]["tts_audio_url"]
+    assert sent_to_google == ["수량을 확인하세요."]
+    assert client.delete(f"/api/workers/{gone}", headers=auth(token)).status_code == 200
+    r = client.post(f"/api/tasks/{task['id']}/steps", json={"sentence": "유리한테 컵을 받아요"}, headers=auth(token))
+    assert r.status_code == 201 and r.json()["steps"][-1]["tts_audio_url"] is None
+    step = task["steps"][1]
+    r = client.patch(f"/api/tasks/{task['id']}/steps/{step['id']}", json={"sentence": "민지 씨가 컵을 닦아요"},
+                     headers=auth(token))
+    assert r.json()["tts_audio_url"] is None
+    assert client.post(f"/api/tasks/{task['id']}/publish", headers=auth(token)).status_code == 200
+    assert sent_to_google == ["수량을 확인하세요."]
+
+
+@pytest.mark.parametrize("registered,text", [
+    ("로자", "ᄅ ᅩ ᄌ ᅡ의 컵"), ("정하늘", "ᄌ ᅥ ᆼ ᄒ ᅡ ᄂ ᅳ ᆯ씨 컵"), ("이서연", "ᄋ\xa0ᅵ\xa0ᄉ\xa0ᅥ\xa0ᄋ\xa0ᅧ\xa0ᆫ에게 컵"),
+    ("김민지", "ㅁㅣㄴㅈㅣ가 컵을"), ("김민지", "-".join(unicodedata.normalize("NFD", "김민지")) + "가"),
+    ("김민지", "미ㄴ지야"), ("정하늘", "하ㄴㅡㄹ이"), ("김민지", "김ㅡ민ㅡ지가"),
+])
+def test_split_jamo_names_are_recomposed(registered, text):
+    """라운드 3 재실행(n3_fuzz의 TTS 기록)에서 찾음: NFD로 푼 자모 사이에 공백·문장부호를 넣거나 호환 자모로 풀어 쓰면
+    NFC가 합치지 못해 가리기·게이트·TTS 게이트가 모두 놓쳤다. 비교 사본에서 낱자모를 음절로 다시 묶는다."""
+    p = Pseudonymizer([("w1", [registered]), ("w2", ["박철수"])])
+    assert p.leaked_workers({"x": text}) == ["w1"], text
+    assert p.speech_blocked(text) == "name"
+    out = p.mask(text)
+    assert out.startswith("근로자 A") and p.leaked_workers(out) is None, out
+    assert p.unmask(out) == clean_text(text)
+    tomb = DeletedNames.from_names("emp-jamo", [registered])
+    assert tomb.hit(text)
+
+
+def test_jamo_recomposition_keeps_ordinary_text():
+    p = Pseudonymizer([("w1", ["김민지"])])
+    for text in ("좋아요ㅋㅋ 컵을 닦아요", "ㅇㅇ 알겠어요", "ㅡㅡ 다시 해요", "ㄱ자 모양으로 놓아요"):
+        assert p.leaked_workers(text) is None, text
+        assert p.mask(text) == text
+
+
+@pytest.mark.parametrize("registered,text", [
+    ("김민지", "오늘 민지ㅋㅋ 컵을 닦아요."), ("김민지", "김민지ㅎㅎ 컵"), ("김민지", "민지ㅋ컵을 닦아요"),
+    ("김민지", "민지ㄱㄱ"), ("김민지", "민지ㅇㅇ 알겠어요"), ("최유리", "유리ㅋㅋㅋ 왔어요"),
+    ("김민지", "ㅁㅣㄴㅈㅣㅋㅋ 컵"), ("김민지", "ㅁㅣㄴㅈㅣㅋ컵"), ("정하늘", "하ㄴㅡㄹ이ㅋㅋ"),
+])
+def test_name_followed_by_jamo_laughter_is_masked(registered, text):
+    """라운드 3 재현 스크립트 u1.py 재실행에서 찾음: 낱자모를 음절로 다시 묶는 규칙이 이름 뒤의 'ㅋㅋ'·'ㅎㅎ'를 받침으로
+    붙여("민지ㅋㅋ" → "민짘ᄏ") 이름이 비교 사본에서 사라졌다. 받침으로 붙일지 애매한 자리는 두 갈래로 모두 본다."""
+    p = Pseudonymizer([("w1", [registered]), ("w2", ["박철수"])])
+    assert p.leaked_workers({"x": text}) == ["w1"], text
+    assert p.speech_blocked(text) == "name"
+    out = p.mask(text)
+    assert "근로자 A" in out and p.leaked_workers(out) is None, out
+    assert p.unmask(out) == clean_text(text)
+    assert DeletedNames.from_names("emp-jamo2", [registered]).hit(text)

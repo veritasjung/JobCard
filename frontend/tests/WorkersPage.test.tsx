@@ -164,26 +164,53 @@ describe("WorkersPage — 개인정보(동의·메모·내보내기·삭제)", (
     await waitFor(() => expect(screen.queryByText("김근로")).not.toBeInTheDocument());
   });
 
-  // 왜: 4차 검증 보완부터 서버가 삭제할 때 직무 글·다른 근로자 메모 속 이름을 '근로자'로 바꾼다(delete_worker).
-  // 예전 문구("지워지지 않아요")는 사실과 달라졌으므로, 바뀐 안내와 needs_review 경고를 확인한다.
-  it("삭제 확인 문구는 직무 글 속 이름이 '근로자'로 바뀐다고 알리고, 삭제 뒤 바꾼 직무·메모·확인 필요를 보여 준다", async () => {
+  // 왜: 라운드 3부터 서버는 삭제할 때 직무 글·다른 근로자 메모를 고치지 않는다(자동 치환이 낱말을 망가뜨렸다).
+  // 이름이 남은 곳은 AI 기능이 꺼지므로, 확인 문구·삭제 뒤 안내가 "고쳐 주세요"로 바뀌었는지 확인한다.
+  it("삭제 확인 문구는 글을 그대로 둔다고 알리고, 삭제 뒤 이름이 남은 직무·메모를 고치라고 안내한다", async () => {
     const user = userEvent.setup();
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    listWorkers.mockResolvedValue([
+      { id: "w1", display_name: "김근로", access_code_hint: "34", access_code_length: 6 },
+      { id: "w2", display_name: "박서준", access_code_hint: "56", access_code_length: 6, note: "유리한테 물어봄" },
+    ]);
     deleteWorker.mockResolvedValue({
       ok: true, wal_checkpointed: true, name_mentions: [
-        { task_id: "t1", title: "근로자 포장 직무", needs_review: true },
-        { worker_id: "w1", field: "note", needs_review: false },
+        { task_id: "t1", title: "포장 직무", needs_review: true },
+        { worker_id: "w2", field: "note", needs_review: true },
       ],
     });
     render(<WorkersPage />);
     await user.click(await screen.findByRole("button", { name: "근로자 김근로 삭제" }));
 
-    expect(confirm.mock.calls[0][0]).toMatch(/이름은 '근로자'로 바뀌어요/);
+    expect(confirm.mock.calls[0][0]).toMatch(/직무 글은 그대로 두지만/);
+    expect(confirm.mock.calls[0][0]).toMatch(/AI 기능이 꺼져요/);
     const notice = await screen.findByRole("status");
-    expect(notice).toHaveTextContent("이름이 적힌 직무를 확인해 주세요");
-    expect(notice).toHaveTextContent("근로자 포장 직무");
-    expect(notice).toHaveTextContent("다른 근로자 메모에 적힌 이름도 바꿨어요");
-    expect(notice).toHaveTextContent("그대로 둔 자리가 있어요");
+    expect(notice).toHaveTextContent("직무 글에 삭제된 근로자 이름이 남아 있어 AI 기능이 꺼져 있습니다 — 고쳐 주세요");
+    expect(notice).toHaveTextContent("포장 직무");
+    expect(notice).toHaveTextContent("다른 근로자 메모에도 이름이 남아 있어");
+    expect(notice).toHaveTextContent("박서준");
+    expect(notice).not.toHaveTextContent("'근로자'로 바꿨");
+    const link = screen.getByRole("link", { name: "'포장 직무' 고치기" });
+    expect(link).toHaveAttribute("href", "/manager?task=t1");
+    expect(screen.getByText(/메모에 삭제된 근로자 이름이 남아 있어 AI 기능이 꺼져 있습니다/)).toBeInTheDocument();
+  });
+
+  it("목록의 note_review 근로자에는 메모를 고치라는 안내를 띄운다", async () => {
+    listWorkers.mockResolvedValue([
+      { id: "w7", display_name: "박서준", access_code_hint: "34", access_code_length: 6, note_review: true },
+    ]);
+    render(<WorkersPage />);
+    expect(await screen.findByText(/메모에 삭제된 근로자 이름이 남아 있어/)).toBeInTheDocument();
+  });
+
+  it.each(["민(주방)", "민1", "민 B", "민."])("핵심이 한 글자인 이름(%s)은 서버로 보내기 전에 막고 이유를 알린다", async (bad) => {
+    const user = userEvent.setup();
+    render(<WorkersPage />);
+    await screen.findByText("김근로");
+    await user.type(screen.getByLabelText("근로자 이름"), bad);
+    await user.click(screen.getByRole("button", { name: "추가" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("두 글자 이상");
+    expect(createWorker).not.toHaveBeenCalled();
   });
 
   it("일반 낱말과 같은 이름이면 경고를 보여 준다", async () => {
