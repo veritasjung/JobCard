@@ -124,15 +124,15 @@ _CONFUSABLE_GROUPS = {
     "k": "кКκΚᴋᏦꓗⲔⲕĸ",
     "l": "ӏӀІіΙιıɩɪʟǀƖᎥꓲꓡᏞⲒⲓᛁاון١۱",
     "m": "мМΜᴍᎷꓟⲘⲙϺ",
-    "n": "пηΝɴꓠⲚⲛոռ",
-    "o": "оОοΟσօՕⲞⲟᴏꓳסهဝ",
+    "n": "пηΝɴꓠⲚⲛոռᥒ",
+    "o": "оОοΟσօՕⲞⲟᴏꓳסهဝөӨ",
     "p": "рРρΡϱⲢⲣᴘᏢꓑ",
     "q": "ԛԚգզ",
     "r": "гᴦʀᎡᏒꓣⲅꭇ",
     "s": "ѕЅꜱᏚᏕꓢƽՏ",
     "t": "тТτΤᴛᎢꓔⲦⲧ",
     "u": "υμսՍᴜꓴʋ",
-    "v": "νѵѴᴠᏙꓦ",
+    "v": "νѵѴᴠᏙꓦʌ",
     "w": "ѡωԝԜᴡᎳᏔꓪաɯ",
     "x": "хХχΧҳⲬⲭꓫ",
     "y": "уУүҮΥγʏᎩᎽꓬϒ",
@@ -151,6 +151,42 @@ for _latin, _chars in _CONFUSABLE_GROUPS.items():
 # 서로 헷갈리는 라틴 글자·숫자를 한 꼴로 모은다(UTS #39 skeleton의 i/l/I/1, 0/O). "Iopez"(대문자 I)·"Smӏth"(키릴 ӏ를 i
 # 자리에)·"J0hn"이 등록 이름과 맞지 않았다(라운드 4-1). 등록 이름과 본문을 같은 규칙으로 접으므로 서로 맞는다.
 _SKELETON = {"i": "l", "1": "l", "0": "o"}
+
+
+# 획·막대·갈고리가 붙은 라틴 글자(Đ·Ł·Ø·Ħ·Ŧ·Ɉ·ʝ·ɨ·ʉ·ɵ…)는 NFD로 분해되지 않아 접기가 그대로 두었다. 그래서 등록 이름
+# "Đức"·"Łukasz"·"Søren"과 본문 "Duc"·"Lukasz"·"Soren"(또는 그 반대)이 서로 다른 이름이 되어 현재 이름·묘비·TTS
+# 게이트를 모두 빠져나갔다(5차 검증 라운드 4-2). 베트남·폴란드·북유럽 이름은 국내 근로자에게 흔해 일부러 꾸민 글이
+# 아니어도 생긴다. 출처: Unicode 문자 이름 'LATIN … LETTER X WITH STROKE/BAR/HOOK …'(UnicodeData.txt)과 UTS #39
+# confusables.txt(ø → o + U+0338, ħ → h + U+0335처럼 '기본 글자 + 결합 부호'로 접히는 항목), CLDR Latin-ASCII 음역
+# (æ → ae, œ → oe, þ → th, ŋ → n). 이름 규칙으로 못 잡는 글자만 아래 표에 손으로 적는다.
+_LATIN_BASE_EXTRA = {
+    "æ": "ae", "Æ": "ae", "œ": "oe", "Œ": "oe", "þ": "th", "Þ": "th", "ð": "d", "Ð": "d", "ŋ": "n", "Ŋ": "n",
+    "ꬰ": "a", "ƛ": "l", "ꞵ": "b", "ɸ": "f", "ʃ": "s", "ʒ": "z", "ɣ": "y", "ƍ": "g", "ĳ": "ij", "Ĳ": "ij",
+}
+# 'LATIN SMALL LETTER D WITH STROKE', 'LATIN CAPITAL LETTER O WITH STROKE AND ACUTE', 'LATIN SMALL LETTER U BAR',
+# 'LATIN SMALL LETTER BARRED O', 'LATIN LETTER SMALL CAPITAL A', 'LATIN LETTER SIDEWAYS O' 꼴. TURNED·REVERSED·INVERTED는
+# 모양이 다른 글자라(ɐ·ǝ·ɹ) 넣지 않는다.
+_LATIN_NAME_RE = re.compile(
+    r"^LATIN (?:SMALL |CAPITAL )?LETTER (?:SMALL CAPITAL |BARRED |SIDEWAYS |)([A-Z])(?: WITH .+| BAR)?$")
+# 보충 평면의 둘러싼 라틴 글자(🄰 SQUARED, 🅐 NEGATIVE CIRCLED, 🅰 NEGATIVE SQUARED)와 지역 표시 글자(🇦, REGIONAL
+# INDICATOR SYMBOL LETTER A)는 NFKC가 풀지 않고 범주가 So(기호)라 비교 사본에서 지워졌다. 그래서 "🅹🅾🅷🅽"·"🇦🇳🇳🇦"가
+# 빈 문자열이 되어 모든 게이트를 지나갔다(라운드 4-2). 이름에 'LATIN CAPITAL/SMALL LETTER X'나 'REGIONAL INDICATOR
+# SYMBOL LETTER X'가 든 기호는 그 글자로 접는다.
+_ENCLOSED_LATIN_RE = re.compile(r"(?:LATIN (?:CAPITAL|SMALL) LETTER|REGIONAL INDICATOR SYMBOL LETTER) ([A-Z])$")
+
+
+@lru_cache(maxsize=8192)
+def latin_base(c: str) -> str:
+    """획·막대가 붙은 라틴 글자·둘러싼 라틴 기호의 기본 글자(소문자). 해당하지 않으면 빈 문자열."""
+    if c in _LATIN_BASE_EXTRA:
+        return _LATIN_BASE_EXTRA[c]
+    if c.isascii() or unicodedata.category(c)[0] in ("M", "C", "Z", "N"):
+        return ""
+    name = unicodedata.name(c, "")
+    m = _LATIN_NAME_RE.match(name)
+    if m is None and unicodedata.category(c)[0] == "S":
+        m = _ENCLOSED_LATIN_RE.search(name)
+    return m.group(1).lower() if m else ""
 
 
 def _dropped_in_fold(c: str) -> bool:
@@ -190,15 +226,22 @@ def _fold_char(ch: str) -> str:
             out.append(c)
             continue
         for d in unicodedata.normalize("NFKD", c):
-            if _dropped_in_fold(d):
-                continue
             if d in _CONFUSABLES:
                 # 대소문자를 접기 전의 모양으로 먼저 본다(그리스 대문자 Η → h, 소문자 η → n).
                 out.append(_confusable(d))
                 continue
+            # 획·막대 라틴 글자(Đ → d)와 둘러싼 라틴 기호(🅐 → a)는 기호로 지우기 '전에' 기본 글자로 접는다.
+            base = latin_base(d)
+            if base:
+                out.append("".join(_confusable(b) for b in base))
+                continue
+            if _dropped_in_fold(d):
+                continue
             for e in unicodedata.normalize("NFKD", d.casefold()):
-                if not _dropped_in_fold(e):
-                    out.append(_confusable(e))
+                if _dropped_in_fold(e):
+                    continue
+                base = latin_base(e)
+                out.append("".join(_confusable(b) for b in base) if base else _confusable(e))
     return "".join(out)
 
 
@@ -295,12 +338,21 @@ def _compose_jamo(chars: list[str], starts: list[int], ends: list[int],
     return out_c, out_s, out_e
 
 
-def _fold_raw(clean: str) -> tuple[list[str], list[int], list[int], bool]:
+# 낱자모 초성 바로 뒤에서 모음 ㅣ 대신 쓰이는 세로줄 모양 글자("민ㅈl", "민ㅈ1", "민ㅈ|" — 라운드 4-2).
+_I_LIKE = frozenset("lI1|ǀıӏ丨¦│｜")
+
+
+def _fold_raw(clean: str, jamo_i: bool = False) -> tuple[list[str], list[int], list[int], bool]:
     chars: list[str] = []
     starts: list[int] = []
     ends: list[int] = []
     has_jamo = False
     for i, ch in enumerate(clean):
+        if jamo_i and chars and _is_cho(chars[-1]) and ch in _I_LIKE:
+            chars.append("ᅵ")
+            starts.append(i)
+            ends.append(i + 1)
+            continue
         for c in _fold_char(ch):
             chars.append(c)
             starts.append(i)
@@ -330,6 +382,10 @@ def _between_drop(c: str, left: str, right: str, src_char: str) -> bool:
             return False
         # 라틴 글자·숫자는 남긴다(별칭 "근로자 A가"의 A, "민ⓐⓑ"처럼 이름에 붙은 꼬리표, "알바1호"·"알바2호"처럼 숫자로만
         # 구별되는 이름). 다만 세로줄 모양(i/l/I/1 → 'l', ǀ·ӏ 등 _SEPARATOR_LIKE)은 구분자로 보고 지운다("김ǀ민ǀ지").
+        # º(U+00BA)·ª(U+00AA)·ᵃ·ⁱ 같은 위·아래 첨자 글자는 NFKC 뒤에 ASCII 'o'·'a'가 되지만 원문에서는 점·줄 모양
+        # 구분자로 쓰인다("유º리" — 라운드 4-2). 원문 글자의 분해 태그로 가린다.
+        if unicodedata.decomposition(src_char).startswith(("<super>", "<sub>")):
+            return True
         return not (c.isascii() and c.isalnum() and c != "l" and ord(src_char) not in _SEPARATOR_LIKE)
     if _is_ascii_letter(left) and _is_ascii_letter(right):
         return not (c.isascii() and c.isalnum()) and not _is_latin_script(c) and not _is_syllable(c)
@@ -421,20 +477,67 @@ def fold_with_spans(clean: str) -> tuple[str, list[int], list[int]]:
     return "".join(chars), starts, ends
 
 
-def fold_variants(clean: str) -> list[tuple[str, list[int], list[int]]]:
+def _drop_ascii_between(chars: list[str], starts: list[int],
+                        ends: list[int]) -> tuple[list[str], list[int], list[int]] | None:
+    """한글 음절 사이에 낀 ASCII 글자·숫자 1~3개를 지운 갈래("민0지", "민o지", "민12지" → "민지"). 없으면 None.
+
+    기본 사본은 이 글자를 남긴다(별칭 "근로자 A가"의 A, "알바1호"·"알바2호"처럼 숫자로만 구별되는 이름). 그래서 가리기는
+    쓰지 않고 최종 게이트·묘비·TTS 게이트에서만 이 갈래를 더 본다 — 걸리면 가리지 않고 막는다(라운드 4-2).
+    """
+    n = len(chars)
+    drop = [False] * n
+    i = 1
+    while i < n - 1:
+        hit = 0
+        if _is_syllable(chars[i - 1]):
+            for run in (1, 2, 3):
+                j = i + run
+                if j < n and _is_syllable(chars[j]) and all(chars[k].isascii() and chars[k].isalnum()
+                                                            for k in range(i, j)):
+                    hit = run
+                    break
+        if hit:
+            for k in range(i, i + hit):
+                drop[k] = True
+            i += hit
+        else:
+            i += 1
+    if not any(drop):
+        return None
+    keep = [k for k in range(n) if not drop[k]]
+    return [chars[k] for k in keep], [starts[k] for k in keep], [ends[k] for k in keep]
+
+
+def fold_variants(clean: str, gate: bool = False) -> list[tuple[str, list[int], list[int]]]:
     """이름 찾기용 비교 사본들: 기본 갈래 + (낱자모가 있으면) strict 갈래 + (라틴 'rn'이 있으면) 그 각각의 rn → m 갈래.
 
     왜: 음절 뒤에 붙은 호환 자음은 받침("미ㄴ지" = 민지)일 수도, 웃음 같은 표시("민지ㅋㅋ")일 수도 있다. 한 사본만
     만들면 어느 쪽을 골라도 다른 쪽에서 이름을 놓친다. 'rn'도 m으로 읽힐 수도 그대로일 수도 있다. 가리기·최종 게이트·
     묘비 대조는 모든 갈래를 본다.
+    gate=True(최종 게이트·묘비·TTS 게이트)면 음절 사이 ASCII 글자·숫자를 지운 갈래와 초성 뒤 세로줄 글자를 ㅣ로 읽은
+    갈래도 더한다("민0지", "민ㅈl" — 라운드 4-2). 가리기에는 쓰지 않는다 — "알바2호"가 다른 근로자 "알바1호"의 조각
+    키와 맞아 엉뚱한 사람 별칭으로 바뀔 수 있어서다. 그래서 이 꼴은 가리지 않고 게이트가 막는다.
     """
-    chars, starts, ends, has_jamo = _fold_raw(clean)
-    branches = [(chars, starts, ends)]
-    if has_jamo:
-        loose = _compose_jamo(chars, starts, ends)
-        strict = _compose_jamo(chars, starts, ends, strict=True)
-        branches = [loose] + ([strict] if strict[0] != loose[0] else [])
+    raws = [_fold_raw(clean)]
+    if gate:
+        # 게이트 갈래: 초성 뒤 세로줄 글자를 모음 ㅣ로 읽는다("민ㅈl" → 민지).
+        alt = _fold_raw(clean, jamo_i=True)
+        if alt[0] != raws[0][0]:
+            raws.append(alt)
+    branches = []
+    for chars, starts, ends, has_jamo in raws:
+        if has_jamo:
+            loose = _compose_jamo(chars, starts, ends)
+            strict = _compose_jamo(chars, starts, ends, strict=True)
+            branches.extend([loose] + ([strict] if strict[0] != loose[0] else []))
+        else:
+            branches.append((chars, starts, ends))
     branches = [_drop_between(*b, clean) for b in branches]
+    if gate:
+        for b in list(branches):
+            dropped = _drop_ascii_between(*b)
+            if dropped is not None:
+                branches.append(dropped)
     for b in list(branches):
         merged = _merge_rn(*b)
         if merged is not None:
@@ -495,6 +598,23 @@ def clean_display_name(name: str | None) -> str:
 BRACKETED_RE = re.compile(r"[(\[{（［｛【〔「『<〈《][^)\]}）］｝】〕」』>〉》]*[)\]}）］｝】〕」』>〉》]?")
 
 
+_SPACED_JAMO_RE = re.compile(r"(?<=[\u1100-\u11FF가-힣])[\s.\-_·ㆍ]+(?=[\u1100-\u11FF])")
+
+
+def _join_spaced_jamo(src: str) -> str:
+    """NFKC한 이름에서 띄어 쓴 낱자모를 음절로 묶는다("ㅁ ㅣ ㄴ 팀장" → "민 팀장").
+
+    왜: 낱자모마다 다른 덩어리로 나뉘어 이름 핵심이 직함("팀장")이 되고, 사람들이 부르는 "민"이 가림 키·묘비에 없었다
+    (5차 검증 라운드 4-2). 비교 사본(fold)은 이미 이렇게 묶으므로 덩어리 나누기도 같은 글자를 보게 한다.
+    """
+    if not any(0x1100 <= ord(c) <= 0x11FF for c in src):
+        return src
+    joined = _SPACED_JAMO_RE.sub("", src)
+    idx = list(range(len(joined)))
+    chars, _, _ = _compose_jamo(list(joined), idx, [i + 1 for i in idx])
+    return "".join(chars)
+
+
 def name_tokens(name: str) -> list[str]:
     """이름을 글자 덩어리로 나눈다: 공백·문장부호·숫자에서 끊고, 한글과 다른 문자(라틴 등)가 바뀌는 곳에서도 끊는다.
 
@@ -502,7 +622,7 @@ def name_tokens(name: str) -> list[str]:
     """
     clean = clean_display_name(name)
     outside = BRACKETED_RE.sub(" ", clean)
-    src = unicodedata.normalize("NFKC", outside if fold(outside) else clean)
+    src = _join_spaced_jamo(unicodedata.normalize("NFKC", outside if fold(outside) else clean))
     tokens: list[str] = []
     cur: list[str] = []
     cur_hangul = None
@@ -540,26 +660,57 @@ def name_core(name: str) -> str:
 
 
 # 이름 뒤에 붙여 쓰는 호칭·직함·관계·부서 낱말(두 글자 이상). "민 팀장"·"민언니"·"민 주방"에서 이 낱말을 떼면 사람들이
-# 부르는 이름은 한 글자 "민"이다(라운드 4-1). 한 글자 호칭 중 이름 끝 글자로 쓰일 일이 없는 씨·님·쌤만 뗀다
-# (_HONORIFIC_1). 형·군·양은 떼지 않는다 — "김형"·"이양"은 두 글자 이름일 수 있다.
+# 부르는 이름은 한 글자 "민"이다(라운드 4-1). 이 목록은 '등록을 거절할지'와 '성 + 이름 예외를 줄지'에만 쓴다 — 가림 키는
+# 목록과 상관없이 한 음절 한글 덩어리를 모두 한 글자 키로 둔다(single_hangul_parts). 예전에는 목록에 없는 직함
+# ("민 파트장"·"민 바리스타"·"민 인턴"·"민 캐셔"…)이 붙은 이름을 '성 + 이름'으로 보고 "민"을 키에서 뺐다(라운드 4-2).
 DESCRIPTOR_WORDS = frozenset({
     "팀장", "과장", "대리", "부장", "사장", "실장", "주임", "차장", "이사", "상무", "전무", "소장", "계장", "반장", "조장",
     "점장", "원장", "대표", "기사", "매니저", "매니져", "사원", "직원", "알바", "선생", "선생님", "선배", "후배", "언니",
     "오빠", "누나", "형님", "누님", "이모", "삼촌", "고모", "막내", "첫째", "둘째", "셋째", "주방", "주방장", "셰프", "쉐프",
     "홀", "카운터", "계산대", "창고", "배달", "포장", "오전", "오후", "야간", "주말", "평일", "담당", "팀원", "씨", "님",
+    # 라운드 4-2에서 빠져나간 직함·신분·근무 낱말
+    "파트장", "파트너", "파트타이머", "파트타임", "바리스타", "인턴", "캐셔", "점원", "신입", "신입생", "수습", "조리사",
+    "조리원", "아르바이트", "아르바이터", "알바생", "주니어", "시니어", "홀서빙", "서빙", "부매니저", "부점장",
+    "정직원", "계약직", "일용직", "실습생", "교육생", "훈련생", "보조", "주방보조", "홀보조", "설거지", "미화", "경비",
+    "배송", "크루", "스태프", "스텝", "리더", "캡틴", "멤버", "동생", "친구", "아저씨", "아줌마", "여사", "학생",
+    "대학생", "관리자", "책임자", "담당자", "월수금", "화목", "주간", "오전조", "오후조", "야간조", "주말조",
 })
-# 한 글자 성. "김 민지"·"민지 김"처럼 성을 띄어 쓴 이름은 한 글자 조각이 있어도 성 + 두 글자 이상 이름이라 받아 준다.
+# 성 + 이름 예외에서 '이름'으로 보지 않는 두 글자 낱말(직함 말고도 별명·모양·때 낱말). 이 낱말이 붙은 한 글자 성은
+# 가림 키로 둔다(fail-closed). 이름으로 쓰일 수도 있는 낱말("새벽")이라 등록은 막지 않는다.
+_NOT_GIVEN_WORDS = frozenset({"하하", "호호", "히히", "작은", "키큰", "안경", "꼬마", "아기", "애기", "새벽"})
+# 한 글자 성. "김 민지"·"민지 김"처럼 성을 띄어 쓴 이름은 한 글자 조각이 있어도 성 + 두 글자 이름이라 받아 준다.
 SURNAMES_1 = frozenset(
     "김이박최정강조윤장임한오서신권황안송류유전홍고문양손배백허남심노하곽성차주우구민진나지엄채원천방공현함변염여추"
     "도소석선설마길연위표명기반라왕금옥육인맹제모탁국어은편용예경봉사부가복태목형피두감음빈동온호범좌팽승간상시갈단견당"
 )
 
 
+# 이름 끝 글자로 쓰일 일이 거의 없는 한 글자 호칭(뗀다 — "민씨"·"민님"·"민쌤" → "민").
 _HONORIFIC_1 = frozenset({"씨", "님", "쌤"})
+# 이름 끝 글자일 수도 있는 한 글자 호칭(군·양·형·샘): "민형"·"이양"은 두 글자 이름일 수 있어 떼지 않고 등록도 받지만,
+# 사람들이 "민군"의 "민"만 부를 수 있으므로 앞 글자도 한 글자 키로 둔다(라운드 4-2). 단 앞 글자가 흔한 낱말·조사와
+# 같은 글자면(이·나·한·수 …) 거의 모든 문장에 걸리므로 두지 않는다.
+_SOFT_HONORIFIC_1 = frozenset({"군", "양", "형", "샘"})
+_HIGH_COLLISION_1 = frozenset("이그저나너한안오도더또제내네우수두세가는은을를의에와과로")
+# 두 덩어리 이름에서 세 글자 이상 덩어리가 이 글자로 끝나면 직함·신분 낱말로 본다(파트장·조리사·바리스타·주니어·
+# 홀서빙 …). 등록 거절 판정에만 쓴다 — 가림 키는 이 판정과 상관없이 한 글자 조각을 둔다.
+_TITLE_ENDINGS = frozenset("장사원생트타터어빙님머금너저프")
 
 
 def _all_hangul(t: str) -> bool:
     return bool(t) and all("가" <= c <= "힣" for c in t)
+
+
+_STRIP_WORDS = tuple(sorted((d for d in DESCRIPTOR_WORDS | _HONORIFIC_1 if len(d) >= 2 or d in _HONORIFIC_1),
+                            key=len, reverse=True))
+
+
+def _strip_title(t: str) -> str:
+    """한글 덩어리 끝의 직함·호칭을 한 번 뗀다("민팀장" → "민", "민쌤" → "민", "반장님" → "반장"). 없으면 그대로."""
+    for d in _STRIP_WORDS:
+        if t.endswith(d) and len(t) > len(d):
+            return t[:-len(d)]
+    return t
 
 
 def _called_parts(name: str) -> list[str]:
@@ -567,14 +718,44 @@ def _called_parts(name: str) -> list[str]:
     parts: list[str] = []
     for t in name_tokens(name or ""):
         if _all_hangul(t):
-            if t in DESCRIPTOR_WORDS:
-                continue
-            for d in sorted(DESCRIPTOR_WORDS, key=len, reverse=True):
-                if (len(d) >= 2 or d in _HONORIFIC_1) and t.endswith(d) and len(t) > len(d):
-                    t = t[:-len(d)]
-                    break
+            if t in DESCRIPTOR_WORDS or _strip_title(t) in DESCRIPTOR_WORDS:
+                continue  # 직함만 있는 덩어리("팀장", "반장님")
+            t = _strip_title(t)
         parts.append(t)
     return parts
+
+
+def _given_like(t: str) -> bool:
+    """성 + 이름 예외의 '이름' 자리로 볼 만한 덩어리: 두 글자 한글이고 직함·모양 낱말이 아니다."""
+    return _all_hangul(t) and len(t) == 2 and t not in DESCRIPTOR_WORDS and t not in _NOT_GIVEN_WORDS
+
+
+def _named_part(t: str, n_parts: int) -> bool:
+    """한 글자 조각과 함께 있어도 그 사람을 부르는 이름으로 볼 만한 두 글자 이상 한글 덩어리인지(등록 거절 판정)."""
+    if not _all_hangul(t) or len(t) < 2 or t in DESCRIPTOR_WORDS:
+        return False
+    if len(t) == 2 or n_parts >= 3:
+        return True  # "김 민지"·"민 새벽"·"응우옌 반 안"
+    return t[-1] not in _TITLE_ENDINGS  # "민 파트장"·"민 바리스타"는 아니다
+
+
+def _surname_exception(parts: list[str]) -> bool:
+    singles = [i for i, t in enumerate(parts) if _all_hangul(t) and len(t) == 1]
+    if len(singles) != 1 or len(parts) != 2:
+        return False
+    i = singles[0]
+    return parts[i] in SURNAMES_1 and _given_like(parts[1 - i])
+
+
+def _soft_singles(name: str) -> list[str]:
+    """한 덩어리 두 글자 이름이 군·양·형·샘으로 끝나면 앞 글자("민군" → "민")."""
+    tokens = [t for t in name_tokens(name or "") if t]
+    if len(tokens) != 1:
+        return []
+    t = tokens[0]
+    if _all_hangul(t) and len(t) == 2 and t[1] in _SOFT_HONORIFIC_1 and t[0] not in _HIGH_COLLISION_1:
+        return [fold(t[0])]
+    return []
 
 
 def single_hangul_parts(name: str) -> list[str]:
@@ -582,21 +763,24 @@ def single_hangul_parts(name: str) -> list[str]:
 
     왜: 핵심 길이 검사(name_core)는 가장 긴 덩어리만 봐서 "민 팀장"·"민AB"·"Lee 민"·"민 주방"이 통과했고, 사람들이
     부르는 "민"은 가리기 키에도 묘비에도 없어 "민이 컵을"·"민한테"가 그대로 AI·Google TTS로 나갔다(라운드 4-1).
-    - 한글 덩어리 끝의 호칭·직함 낱말(DESCRIPTOR_WORDS)은 떼고 본다("민팀장" → "민"). 그 낱말만 있는 덩어리는 뺀다.
-    - 조각이 둘이고 한 글자 조각이 한 글자 성이며 다른 조각이 두 글자 이상 한글이면 성 + 이름("김 민지", "민지 김")으로
-      보고 빼 준다 — 성만 따로 부르지는 않는다.
+    라운드 4-2에서는 직함 목록에 없는 낱말("민 파트장"·"민 인턴"·"민 바리스타")이 붙으면 '성 + 이름'으로 잘못 봐서
+    "민"을 뺐다. 그래서 목록으로 직함을 맞히지 않고, 한 음절 한글 덩어리는 모두 한 글자 키로 둔다. 예외는 하나뿐이다:
+    덩어리가 둘이고 한 글자 쪽이 한 글자 성이며 다른 쪽이 두 글자 이름 꼴(_given_like)이면 성 + 이름("김 민지",
+    "민지 김")으로 보고 뺀다 — 흔한 성("이"·"김"·"나")을 키로 두면 거의 모든 문장이 가려진다.
+    - 한글 덩어리 끝의 호칭·직함(DESCRIPTOR_WORDS, 씨·님·쌤)은 떼고 본다("민팀장"·"민쌤" → "민").
+    - 띄어 쓴 낱자모는 먼저 음절로 묶는다("ㅁ ㅣ ㄴ 팀장" → "민").
+    - 한 덩어리 두 글자 이름이 군·양·형·샘으로 끝나면 앞 글자도 넣는다("민군" → "민").
     privacy가 이 글자들을 한 글자 이름 키(단독·조사 결합 자리)로 가리고 묘비에도 남긴다("응우옌 반 안"의 "안").
     """
     parts = _called_parts(name)
-    singles = [i for i, t in enumerate(parts) if _all_hangul(t) and len(t) == 1]
-    if len(singles) == 1 and len(parts) == 2:
-        i = singles[0]
-        other = parts[1 - i]
-        if parts[i] in SURNAMES_1 and _all_hangul(other) and len(other) >= 2:
-            return []
     out: list[str] = []
-    for i in singles:
-        f = fold(parts[i])
+    if not _surname_exception(parts):
+        for t in parts:
+            if _all_hangul(t) and len(t) == 1:
+                f = fold(t)
+                if f not in out:
+                    out.append(f)
+    for f in _soft_singles(name):
         if f not in out:
             out.append(f)
     return out
@@ -605,13 +789,17 @@ def single_hangul_parts(name: str) -> list[str]:
 def single_hangul_part(name: str) -> str:
     """등록을 거절할 '한 글자로 불리는 이름'이면 그 글자, 아니면 빈 문자열(schemas.WorkerCreate/WorkerUpdate).
 
-    한 글자 한글 조각(single_hangul_parts)이 있고, 호칭·직함을 뗀 나머지에 두 글자 이상 한글 조각이 없으면 이 사람은
-    한 글자로 불린다("민 팀장"·"민AB"·"Lee 민"·"민씨" → "민"). "응우옌 반 안"처럼 두 글자 이상 조각이 따로 있는
-    이름은 받아 주고, 한 글자 조각은 privacy가 한 글자 이름 키로 가린다.
+    한 음절 한글 조각이 있고(성 + 이름 예외 제외), 호칭·직함을 뗀 나머지에 그 사람을 부르는 두 글자 이상 한글 이름이
+    없으면 이 사람은 한 글자로 불린다("민 팀장"·"민 파트장"·"민 인턴"·"민AB"·"Lee 민"·"민씨"·"민쌤" → "민").
+    "응우옌 반 안"처럼 이름 덩어리가 따로 있는 이름은 받아 주고, 한 글자 조각은 privacy가 한 글자 이름 키로 가린다.
+    군·양·형·샘으로 끝나는 두 글자 이름("민형")은 진짜 이름일 수 있어 받는다(앞 글자는 키로 둔다).
     """
-    singles = single_hangul_parts(name)
+    parts = _called_parts(name)
+    if _surname_exception(parts):
+        return ""
+    singles = [t for t in parts if _all_hangul(t) and len(t) == 1]
     if not singles:
         return ""
-    if any(_all_hangul(t) and len(t) >= 2 for t in _called_parts(name)):
+    if any(_named_part(t, len(parts)) for t in parts):
         return ""
-    return singles[0]
+    return fold(singles[0])

@@ -261,6 +261,8 @@ class DeletedNameKey(Base):
     남기고, 최종 게이트(ai_gateway)가 보낼 글의 같은 길이 부분 문자열을 모두 해시해 대조한다(privacy.DeletedNames).
     key_len은 대조할 부분 문자열 길이다(1이면 예전에 등록된 한 글자 이름 — 단독 낱말·조사 결합 자리만 본다).
     JOBCARD_SECRET를 바꾸면 이 해시는 더 맞지 않는다(docs/security/secrets.md) — 접속 코드 해시와 같은 제약이다.
+    key_len=0인 행은 이름 키가 아니라 사업장마다 하나 두는 '키 세대 확인값'(고정 문자열의 HMAC)이다. 지금 시크릿과
+    어긋나면 묘비가 낡았다고 보고 그 사업장의 AI·TTS를 끈다(fail-closed — privacy.DeletedNames.stale).
     """
     __tablename__ = "deleted_name_keys"
     __table_args__ = (

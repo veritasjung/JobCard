@@ -3,16 +3,20 @@ import { api, AuthError, type HistoryCard, type TodayCard } from "../api";
 import { ActionChip } from "../actions";
 import { mergeStepMedia, useMediaRefresh } from "../media";
 import { cn } from "../cn";
+import { pickLocalKoreanVoice } from "../speech";
 
 // 자동 '막힘' 감지 임계값. 이 신호가 대시보드 stuck_steps로 전달된다.
 const STUCK_REPLAY_THRESHOLD = 3; // 다시듣기 3회 이상
 const STUCK_DURATION_SEC = 120; // 한 단계 2분 초과
 
+// 서버가 음성 파일을 주지 않은 단계(실명이 든 문장이라 Google TTS로 보내지 않음 — 서버 TTS 게이트)를 기기에서 읽는다.
 function playBrowserTts(text: string) {
   if (!("speechSynthesis" in window)) return;
   const u = new SpeechSynthesisUtterance(text);
   u.lang = "ko-KR";
   u.rate = 0.9;
+  const local = pickLocalKoreanVoice(window.speechSynthesis.getVoices?.() ?? []);
+  if (local) u.voice = local;
   window.speechSynthesis.cancel();
   window.speechSynthesis.speak(u);
 }

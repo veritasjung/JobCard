@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import WorkerPage from "../src/pages/WorkerPage";
+import { pickLocalKoreanVoice } from "../src/speech";
 
 const logStep = vi.fn().mockResolvedValue({ ok: true });
 const today = vi.fn();
@@ -218,5 +219,38 @@ describe("WorkerPage 음성 폴백", () => {
       vi.unstubAllGlobals();
       delete (window as unknown as { speechSynthesis?: unknown }).speechSynthesis;
     }
+  });
+
+  it("브라우저 음성으로 읽을 때 기기 안(localService) 한국어 음성을 고른다(원격 음성으로 문장이 나가지 않게)", async () => {
+    const speak = vi.fn();
+    const utterances: { text: string; voice?: unknown }[] = [];
+    class FakeUtterance {
+      text: string; lang = ""; rate = 1; voice?: unknown;
+      constructor(text: string) { this.text = text; utterances.push(this); }
+    }
+    const remote = { name: "Google 한국의", lang: "ko-KR", localService: false };
+    const local = { name: "Yuna", lang: "ko_KR", localService: true };
+    vi.stubGlobal("SpeechSynthesisUtterance", FakeUtterance);
+    Object.defineProperty(window, "speechSynthesis", {
+      value: { speak, cancel: vi.fn(), getVoices: () => [remote, { name: "Sam", lang: "en-US", localService: true }, local] },
+      configurable: true,
+    });
+    vi.stubGlobal("Audio", vi.fn());
+    try {
+      await renderAndWait();
+      await waitFor(() => expect(speak).toHaveBeenCalled());
+      expect(utterances[0].voice).toBe(local);
+    } finally {
+      vi.unstubAllGlobals();
+      delete (window as unknown as { speechSynthesis?: unknown }).speechSynthesis;
+    }
+  });
+
+  it("pickLocalKoreanVoice: 기기 안 한국어 음성이 없으면 null(기본 음성으로 읽는다)", () => {
+    const v = (lang: string, localService: boolean) => ({ lang, localService }) as unknown as SpeechSynthesisVoice;
+    expect(pickLocalKoreanVoice([v("ko-KR", false), v("en-US", true)])).toBeNull();
+    expect(pickLocalKoreanVoice([])).toBeNull();
+    const ok = v("ko-KR", true);
+    expect(pickLocalKoreanVoice([v("ko-KR", false), ok])).toBe(ok);
   });
 });

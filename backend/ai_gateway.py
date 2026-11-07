@@ -41,6 +41,11 @@ class PrivacyBlocked(Exception):
 
 
 def _block_reason(masker: Pseudonymizer, kind: str, payload: Any) -> str | None:
+    if masker.hold_reason:
+        # 이름 확인 플래그가 켜진 직무·단계(삭제된 근로자 이름이 남음): 묘비 대조와 상관없이 막는다 — 시크릿 교체로
+        # 묘비가 맞지 않아도 플래그가 AI를 끈다(라운드 4-2). 사유만 남긴다.
+        logger.warning("AI 전송 차단(%s): %s gate", kind, masker.hold_reason)
+        return "deleted-name"
     leaked = masker.leaked_workers(payload)
     if leaked is not None:
         ids = sorted({w for w in leaked if w}) or ["(id 없음)"]
@@ -63,6 +68,11 @@ def speech_allowed(masker: Pseudonymizer, text: str) -> bool:
         return True
     logger.info("Google TTS 전송 차단: %s gate (브라우저 음성합성으로 대신합니다)", reason)
     return False
+
+
+def speech_held(reason: str) -> None:
+    """이름 확인 플래그가 켜진 단계라 Google TTS로 보내지 않았다는 로그(사유만)."""
+    logger.info("Google TTS 전송 차단: %s gate (브라우저 음성합성으로 대신합니다)", reason)
 
 
 def decompose(masker: Pseudonymizer, raw_input: str, context: dict | None = None) -> dict:

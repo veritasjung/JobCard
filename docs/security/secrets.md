@@ -105,6 +105,11 @@ compose에는 하위호환을 위해 `JOBCARD_SECRET: "${JOBCARD_SECRET:-}"` 줄
 ④ 삭제한 근로자 이름의 묘비(`deleted_name_keys`, HMAC)도 더는 맞지 않는다 — 평문이 없어 새 키로 다시 만들 수 없으므로,
 교체 뒤에는 직무 글·메모에 남은 **삭제된 근로자 이름을 게이트가 알아보지 못한다**. 교체 전에 근로자 관리·직무 검토 화면의
 "삭제된 근로자 이름이 남아 있어 AI 기능이 꺼져 있습니다" 안내가 뜬 글을 모두 고쳐 두어야 한다(docs/privacy/data-map.md).
+고치지 않고 교체하면 서버가 묘비 키 세대 확인값(`deleted_name_keys.key_len = 0` 행)으로 알아보고, 묘비가 있는 사업장의
+**AI 호출과 Google TTS를 모두 끈다**(fail-closed — 로그 경고 "묘비가 지금 JOBCARD_SECRET과 맞지 않습니다"). 이름 확인
+플래그가 켜진 직무·단계·메모는 교체와 상관없이 계속 AI·TTS에서 빠지고, 교체 뒤에는 플래그를 다시 계산하지 않는다.
+그 사업장의 플래그가 켜진 글을 사업주와 함께 고친 뒤 낡은 묘비를 지워 AI를 다시 켠다:
+`docker compose exec backend python manage.py forget-stale-deleted-names --dry-run` (대상 확인) → `--dry-run` 없이 실행.
 
 1. 공지 후 점검 시간에 새 값을 만든다:
    `python -c "import secrets; print(secrets.token_urlsafe(48))" > secrets/jobcard_secret.txt`

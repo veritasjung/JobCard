@@ -11,6 +11,7 @@
     docker compose exec backend python manage.py purge [--dry-run]   # 보존기간 지난 데이터 삭제(평소에는 scheduler 서비스가 매일 한다)
     docker compose exec backend python manage.py gc-media [--dry-run]  # 고아 사진·TTS만 정리(purge도 함께 한다)
     python manage.py schedule    # 하루 한 번 purge를 도는 루프(compose의 scheduler 서비스가 실행한다)
+    docker compose exec backend python manage.py forget-stale-deleted-names [--dry-run]  # 시크릿 교체 뒤 낡은 묘비 정리
 """
 from __future__ import annotations
 
@@ -154,6 +155,40 @@ def schedule() -> None:
     print("보존기간 삭제 스케줄 종료", flush=True)
 
 
+def stale_deleted_name_employers(db) -> list[str]:
+    """삭제된 근로자 이름 묘비가 지금 JOBCARD_SECRET과 맞지 않는(시크릿 교체 전에 만든) 사업장 id들."""
+    from models import DeletedNameKey
+    from privacy import load_deleted_names
+
+    ids = sorted(set(db.scalars(select(DeletedNameKey.employer_id)).all()))
+    return [eid for eid in ids if load_deleted_names(db, eid).stale]
+
+
+def forget_stale_deleted_names(dry_run: bool) -> None:
+    """시크릿을 바꿔 대조할 수 없게 된 묘비를 지운다(그 사업장의 AI·TTS가 다시 켜진다).
+
+    왜: 묘비는 평문 없이 HMAC만 있어 새 시크릿으로 다시 만들 수 없다. 낡은 묘비가 있는 사업장은 AI·Google TTS가 모두
+    꺼진다(fail-closed — privacy.DeletedNames.stale). 운영자가 그 사업장의 '이름 확인 필요' 직무·메모를 사업주와
+    함께 고친 뒤 이 명령으로 낡은 묘비를 지운다. 이름 확인 플래그는 지우지 않는다 — 켜진 직무·단계·메모는 사업주가
+    고칠 때까지 계속 AI·TTS에서 빠진다(main._hold_for_review). docs/security/secrets.md 3절.
+    """
+    from sqlalchemy import delete as sa_delete
+    from models import DeletedNameKey
+
+    db_migrate.ensure_schema_ready()
+    with SessionLocal() as db:
+        stale = stale_deleted_name_employers(db)
+        for eid in stale:
+            n = len(db.scalars(select(DeletedNameKey.id).where(DeletedNameKey.employer_id == eid)).all())
+            print(f"사업장 {eid}: 낡은 묘비 {n}행 {'지울 대상(dry-run)' if dry_run else '지움'}")
+            if not dry_run:
+                db.execute(sa_delete(DeletedNameKey).where(DeletedNameKey.employer_id == eid))
+        if not dry_run:
+            db.commit()
+    if not stale:
+        print("낡은 묘비가 있는 사업장이 없습니다.")
+
+
 def gc_media(dry_run: bool) -> None:
     """고아 사진·TTS 정리(media.gc)만 따로 돌린다. purge도 매번 같은 정리를 하므로, 보통은 scheduler의 매일 purge로 충분하다.
 
@@ -190,6 +225,10 @@ def main(argv: list[str] | None = None) -> None:
     m = sub.add_parser("gc-media", help="레코드 없는 사진·TTS 파일과 어느 단계도 쓰지 않는 레코드 삭제")
     m.add_argument("--dry-run", action="store_true", help="지우지 않고 개수만 보여 주기")
 
+    f = sub.add_parser("forget-stale-deleted-names",
+                       help="JOBCARD_SECRET 교체로 대조할 수 없게 된 삭제 이름 묘비 지우기(이름 확인 플래그는 그대로)")
+    f.add_argument("--dry-run", action="store_true", help="지우지 않고 대상만 보여 주기")
+
     args = parser.parse_args(argv)
     if args.cmd == "migrate":
         migrate()
@@ -202,6 +241,9 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.cmd == "gc-media":
         gc_media(args.dry_run)
+        return
+    if args.cmd == "forget-stale-deleted-names":
+        forget_stale_deleted_names(args.dry_run)
         return
     pw = _read_password(args.password_stdin)
     if args.cmd == "create-employer":

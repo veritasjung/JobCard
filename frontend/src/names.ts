@@ -27,13 +27,32 @@ export function nameCoreLength(name: string): number {
 }
 
 // 이름 끝에 붙여 쓰는 호칭·직함·관계·부서 낱말. 서버 textnorm.DESCRIPTOR_WORDS와 같은 목록이다.
-const DESCRIPTOR_WORDS = [
+// 이 목록은 '등록 거절 안내'에만 쓴다 — 서버는 목록과 상관없이 한 음절 한글 조각을 모두 가린다(5차 검증 라운드 4-2:
+// "민 파트장"·"민 인턴"·"민 바리스타"가 목록에 없어 등록되고 "민"이 가려지지 않았다).
+const DESCRIPTOR_SET = new Set([
   "팀장", "과장", "대리", "부장", "사장", "실장", "주임", "차장", "이사", "상무", "전무", "소장", "계장", "반장", "조장",
   "점장", "원장", "대표", "기사", "매니저", "매니져", "사원", "직원", "알바", "선생", "선생님", "선배", "후배", "언니",
   "오빠", "누나", "형님", "누님", "이모", "삼촌", "고모", "막내", "첫째", "둘째", "셋째", "주방", "주방장", "셰프", "쉐프",
   "홀", "카운터", "계산대", "창고", "배달", "포장", "오전", "오후", "야간", "주말", "평일", "담당", "팀원", "씨", "님",
-].sort((a, b) => b.length - a.length);
+  "파트장", "파트너", "파트타이머", "파트타임", "바리스타", "인턴", "캐셔", "점원", "신입", "신입생", "수습", "조리사",
+  "조리원", "아르바이트", "아르바이터", "알바생", "주니어", "시니어", "홀서빙", "서빙", "부매니저", "부점장",
+  "정직원", "계약직", "일용직", "실습생", "교육생", "훈련생", "보조", "주방보조", "홀보조", "설거지", "미화", "경비",
+  "배송", "크루", "스태프", "스텝", "리더", "캡틴", "멤버", "동생", "친구", "아저씨", "아줌마", "여사", "학생",
+  "대학생", "관리자", "책임자", "담당자", "월수금", "화목", "주간", "오전조", "오후조", "야간조", "주말조",
+]);
 const HONORIFIC_1 = new Set(["씨", "님", "쌤"]);
+const STRIP_WORDS = [...DESCRIPTOR_SET, ...HONORIFIC_1]
+  .filter((w) => w.length >= 2 || HONORIFIC_1.has(w))
+  .sort((a, b) => b.length - a.length);
+// 성 + 이름 예외에서 '이름'으로 보지 않는 두 글자 낱말(서버 _NOT_GIVEN_WORDS).
+const NOT_GIVEN = new Set(["하하", "호호", "히히", "작은", "키큰", "안경", "꼬마", "아기", "애기", "새벽"]);
+// 한 글자 성(서버 SURNAMES_1).
+const SURNAMES_1 = new Set(Array.from(
+  "김이박최정강조윤장임한오서신권황안송류유전홍고문양손배백허남심노하곽성차주우구민진나지엄채원천방공현함변염여추" +
+  "도소석선설마길연위표명기반라왕금옥육인맹제모탁국어은편용예경봉사부가복태목형피두감음빈동온호범좌팽승간상시갈단견당",
+));
+// 두 덩어리 이름의 세 글자 이상 덩어리가 이 글자로 끝나면 직함·신분 낱말로 본다(서버 _TITLE_ENDINGS).
+const TITLE_ENDINGS = new Set(Array.from("장사원생트타터어빙님머금너저프"));
 const ALL_HANGUL = /^[가-힣]+$/u;
 
 function nameTokens(name: string): string[] {
@@ -58,28 +77,53 @@ function nameTokens(name: string): string[] {
   return tokens;
 }
 
-// 이름에서 사람들이 따로 부를 '한 글자 한글 조각'(없으면 ""). 서버 textnorm.single_hangul_part와 같은 규칙이다
-// (서버가 최종 판정한다 — 여기는 안내용).
-// 왜: "민 팀장"·"민AB"·"Lee 민"은 핵심이 두 글자 이상이라 등록됐지만, 사람들이 부르는 "민"은 한 글자라 AI로 보낼 글에서
-// 가릴 수 없었다(5차 검증 라운드 4-1). "김 민지"·"민지 김"·"응우옌 반 안"처럼 두 글자 이상 조각이 있는 이름은 받는다.
-export function oneCharHangulPart(name: string): string {
+function stripTitle(t: string): string {
+  const d = STRIP_WORDS.find((w) => t.endsWith(w) && t.length > w.length);
+  return d ? t.slice(0, t.length - d.length) : t;
+}
+
+function calledParts(name: string): string[] {
   const parts: string[] = [];
   for (let t of nameTokens(name)) {
     if (ALL_HANGUL.test(t)) {
-      if (DESCRIPTOR_WORDS.includes(t)) continue;
-      const d = DESCRIPTOR_WORDS.find((w) => (w.length >= 2 || HONORIFIC_1.has(w)) && t.endsWith(w) && t.length > w.length);
-      if (d) t = t.slice(0, t.length - d.length);
+      if (DESCRIPTOR_SET.has(t) || DESCRIPTOR_SET.has(stripTitle(t))) continue;
+      t = stripTitle(t);
     }
     parts.push(t);
   }
-  const singles = parts.filter((t) => ALL_HANGUL.test(t) && t.length === 1);
+  return parts;
+}
+
+const isSingle = (t: string) => ALL_HANGUL.test(t) && t.length === 1;
+
+function surnameException(parts: string[]): boolean {
+  const singles = parts.filter(isSingle);
+  if (singles.length !== 1 || parts.length !== 2) return false;
+  const other = parts.find((t) => !isSingle(t)) ?? "";
+  return SURNAMES_1.has(singles[0]) && ALL_HANGUL.test(other) && other.length === 2
+    && !DESCRIPTOR_SET.has(other) && !NOT_GIVEN.has(other);
+}
+
+function namedPart(t: string, nParts: number): boolean {
+  if (!ALL_HANGUL.test(t) || t.length < 2 || DESCRIPTOR_SET.has(t)) return false;
+  if (t.length === 2 || nParts >= 3) return true;
+  return !TITLE_ENDINGS.has(t[t.length - 1]);
+}
+
+// 이름에서 사람들이 따로 부를 '한 글자 한글 조각'(없으면 ""). 서버 textnorm.single_hangul_part와 같은 규칙이다
+// (서버가 최종 판정한다 — 여기는 안내용).
+// 왜: "민 팀장"·"민AB"·"Lee 민"·"민 파트장"·"민쌤"은 핵심이 두 글자 이상이라 등록됐지만, 사람들이 부르는 "민"은 한
+// 글자라 AI로 보낼 글에서 가리기 어렵다(5차 검증 라운드 4-1·4-2). "김 민지"·"민지 김"·"응우옌 반 안"처럼 이름 덩어리가
+// 따로 있는 이름은 받는다.
+export function oneCharHangulPart(name: string): string {
+  const parts = calledParts(name);
+  if (surnameException(parts)) return "";
+  const singles = parts.filter(isSingle);
   if (singles.length === 0) return "";
-  // 호칭·직함을 뗀 나머지에 두 글자 이상 한글 조각이 있으면 받는다("김 민지", "응우옌 반 안" — 한 글자 조각은 서버가
-  // 따로 가린다).
-  if (parts.some((t) => ALL_HANGUL.test(t) && t.length >= 2)) return "";
+  if (parts.some((t) => namedPart(t, parts.length))) return "";
   return singles[0];
 }
 
 export const ONE_CHAR_PART_MESSAGE =
-  "이름에 따로 부르는 한 글자 조각이 있어요(예: '민 팀장', '민AB', 'Lee 민'). 한 글자는 AI로 보낼 때 가릴 수 없어요. " +
+  "이름에 따로 부르는 한 글자 조각이 있어요(예: '민 팀장', '민 파트장', '민AB', 'Lee 민'). 한 글자는 AI로 보낼 때 가릴 수 없어요. " +
   "성과 이름을 함께(예: 김민) 쓰고, 직함·부서·구별 표시는 메모에 적어 주세요.";

@@ -18,3 +18,15 @@ describe("oneCharHangulPart", () => {
     },
   );
 });
+
+// 5차 검증 라운드 4-2: 직함 목록에 없던 낱말·호칭이 붙은 한 글자 이름이 등록됐다.
+describe("oneCharHangulPart (라운드 4-2)", () => {
+  it.each(["민 파트장", "민 바리스타", "민 인턴", "민 캐셔", "민 점원", "민 신입", "민 조리사", "민 아르바이트", "민 반장님",
+    "민 주니어", "민 홀서빙", "민쌤"])("%s의 한 글자 조각을 찾는다", (name) => {
+    expect(oneCharHangulPart(name)).toBe("민");
+  });
+
+  it.each(["민 새벽", "민형", "김 새벽", "박 지원"])("%s은(는) 받아 준다(서버가 한 글자 조각을 따로 가린다)", (name) => {
+    expect(oneCharHangulPart(name)).toBe("");
+  });
+});

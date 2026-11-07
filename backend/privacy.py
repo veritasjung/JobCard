@@ -115,11 +115,19 @@ _ONE_CHAR_LONG_TAILS = tuple(sorted({
     "씨", "님", "쌤", "선생", "언니", "오빠", "누나", "형님", "누님", "이모", "삼촌", "고모", "선배", "후배", "막내",
     "대리", "과장", "팀장", "부장", "사장", "실장", "주임", "차장", "이사", "상무", "전무", "소장", "계장", "반장", "조장",
     "점장", "원장", "대표", "기사", "매니저", "매니져", "사원", "직원", "알바", "담당", "팀원", "셰프", "쉐프", "주방장",
+    # 라운드 4-2: 목록에 없던 조사·호칭("민에겐", "민더러", "민조차", "민마저", "민이여")이 그대로 나갔다.
+    "에겐", "한텐", "더러", "보고", "조차", "마저", "이여", "이시여", "께선", "께서는", "에게도", "한테도", "이라도",
+    "라도", "이든", "이며", "이랑도", "이야말로", "야말로", "만큼", "마냥", "대로", "밖에", "이니까", "니까",
 }, key=len, reverse=True))
 _ONE_CHAR_SHORT_TAILS = frozenset({
     "이", "가", "은", "는", "을", "를", "의", "에", "께", "도", "만", "와", "과", "랑", "야", "아", "요", "나", "네", "로",
-    "고", "형", "군", "양",
+    "고", "형", "군", "양", "뿐", "여", "샘", "쌤", "님", "씨", "께", "께", "엔", "랑", "든", "며", "단",
 })
+
+
+def _is_jamo(ch: str) -> bool:
+    cp = ord(ch)
+    return 0x1100 <= cp <= 0x11FF or 0x3131 <= cp <= 0x318E or 0xFFA0 <= cp <= 0xFFDC
 
 # 별칭 글자. 서로가 서로의 앞부분이 되지 않게(prefix-free) A..Y, 그다음 ZA..ZY, ZZA … 로 늘린다.
 # 예전에는 A..Z 다음 AA, AB …를 써서 'A'가 'AB'의 앞부분이었다. mask가 "근로자 A B조"로 띄워 보내도 LLM이 공백을
@@ -315,6 +323,9 @@ def one_char_name_spot(clean: str, i: int) -> bool:
     j = i + 1
     if _word_ends(clean, j):
         return True
+    # 이름 바로 뒤의 낱자모 덩어리("민ㅋㅋ", "민ㅎㅎ")는 웃음·말끝 표시라 낱말 끝으로 본다(라운드 4-2).
+    if _is_jamo(clean[j]):
+        return True
     # 이름 바로 뒤에 붙은 숫자·라틴 꼬리표 한 덩어리("민1 씨", "민B가")는 구별 표시다 — 그 뒤를 본다(라운드 4-1).
     k = j
     while k < len(clean) and unicodedata.normalize("NFKC", clean[k]).isdigit():
@@ -455,7 +466,7 @@ class NameMatcher:
         found: set[int] = set()
         for piece in pieces:
             if self.keys:
-                for folded, _, _ in fold_variants(piece):
+                for folded, _, _ in fold_variants(piece, gate=True):
                     generic = _generic_spans(folded)
                     found.update(label for key, label in self.keys.items() if _occurs_as_name(folded, key, generic))
             if self.single_keys:
@@ -493,6 +504,15 @@ def _prefix_material(key: str) -> str:
     return _PREFIX_TAG + key[:_PREFIX_LEN]
 
 
+# 묘비 키 세대 확인값: 같은 hasher로 고정 문자열을 해시해 key_len=0 행으로 남긴다(이름 키는 길이 1 이상이고 NUL을 담을 수
+# 없어 겹치지 않는다). 왜: JOBCARD_SECRET를 바꾸면 묘비 HMAC이 더 맞지 않아, 삭제된 근로자 이름이 AI·Google TTS로
+# 그대로 나갔다(fail-open — 5차 검증 라운드 4-2 rotate.py). 확인값이 지금 시크릿과 어긋나면 그 사업장의 묘비를
+# '낡음(stale)'으로 보고 모든 글을 걸린 것으로 친다(fail-closed) — AI·TTS가 꺼지고 운영 경고를 남긴다.
+_KEYCHECK_MATERIAL = "\x00keycheck"
+_KEYCHECK_LEN = 0
+_stale_warned: set[str] = set()
+
+
 class DeletedNames:
     """한 사업장의 삭제된 근로자 이름 묘비(HMAC 집합)와 그 대조.
 
@@ -512,9 +532,13 @@ class DeletedNames:
         self.lens: set[int] = set()
         self._by_prefix: dict[bytes, set[int]] = {}
         self._unindexed: set[int] = set()  # key_prefix가 없는 예전 행의 키 길이(2 이상)
+        checks: set[str] = set()
         for row in rows:
             key_len, key_hmac = row[0], row[1]
             key_prefix = row[2] if len(row) > 2 else None
+            if key_len == _KEYCHECK_LEN:
+                checks.add(str(key_hmac))
+                continue
             try:
                 self.hashes.add(bytes.fromhex(key_hmac))
                 n = int(key_len)
@@ -528,6 +552,16 @@ class DeletedNames:
             except (TypeError, ValueError):
                 self._unindexed.add(n)
         self._hasher = None
+        # 지금 시크릿으로 만든 값과 다른 확인값이 하나라도 있으면 묘비가 낡았다(시크릿 교체). 교체 뒤 새로 지운 근로자 때문에
+        # 새 확인값이 더해져도 옛 묘비는 여전히 대조할 수 없으므로 낡은 채로 둔다(운영자가 manage.py
+        # forget-stale-deleted-names로 정리할 때까지). 확인값이 없는 예전 묘비는 판정할 수 없어 맞는 것으로 둔다(이 기능
+        # 전에 만든 개발용 DB뿐이다 — 다음 삭제 때 확인값이 붙는다).
+        self.stale = bool(checks) and bool(self.hashes) and any(
+            c != DeletedNames.keycheck(employer_id) for c in checks)
+        if self.stale and employer_id not in _stale_warned:
+            _stale_warned.add(employer_id)
+            logger.warning("삭제된 근로자 이름 묘비가 지금 JOBCARD_SECRET과 맞지 않습니다(시크릿 교체). employer_id=%s — "
+                           "이 사업장의 AI·Google TTS를 끕니다(docs/security/secrets.md 3절).", employer_id)
         self._memo: dict[str, bool] = {}
         # 같은 부분 문자열의 HMAC은 한 번만 계산한다. 크기를 넘으면 오래된 것부터 버린다(LRU) — 예전에는 20만 개에서
         # 더 담지 않아, 캐시가 찬 뒤에는 모든 부분 문자열을 다시 해시했다.
@@ -540,6 +574,11 @@ class DeletedNames:
         return [(len(k), digest(k).hex(), digest(_prefix_material(k)).hex() if len(k) >= MIN_NAME_LEN else None)
                 for k in sorted(keys)]
 
+    @staticmethod
+    def keycheck(employer_id: str) -> str:
+        """이 사업장 묘비 키 세대의 확인값(지금 시크릿 기준)."""
+        return deleted_name_hasher(employer_id)(_KEYCHECK_MATERIAL).hex()
+
     @classmethod
     def from_names(cls, employer_id: str, names: Iterable[str]) -> "DeletedNames":
         """평문 이름에서 바로 만든다(테스트·삭제 직전 계산용). 저장은 record_deleted_names가 한다."""
@@ -548,6 +587,38 @@ class DeletedNames:
     def __bool__(self) -> bool:
         return bool(self.hashes)
 
+    def hit_ranges(self, clean: str) -> list[tuple[int, int]]:
+        """clean(textnorm.clean_text 결과)에서 묘비 키와 맞은 자리들(clean 기준 [시작, 끝)). 가리기 전 원문 대조용.
+
+        Pseudonymizer.mask가 '현재 근로자 이름 조각을 품은 더 긴 삭제 이름'("박나라" — 남은 근로자 최나라의 '나라'가 먼저
+        가려져 묘비가 못 보던 꼴)을 찾는 데 쓴다.
+        """
+        out: list[tuple[int, int]] = []
+        if not self.hashes or not clean:
+            return out
+        for folded, idx, ends in fold_variants(clean, gate=True):
+            if len(folded) < MIN_NAME_LEN:
+                continue
+            generic = _generic_spans(folded)
+            cands: list[tuple[int, set[int]]] = []
+            if self._by_prefix:
+                for i in range(len(folded) - _PREFIX_LEN + 1):
+                    lens = self._by_prefix.get(self._digest(_PREFIX_TAG + folded[i:i + _PREFIX_LEN]))
+                    if lens:
+                        cands.append((i, lens))
+            if self._unindexed:
+                cands.extend((i, self._unindexed) for i in range(len(folded)))
+            for i, lens in cands:
+                for n in lens:
+                    if self._match_at(folded, generic, i, n):
+                        out.append((idx[i], ends[i + n - 1]))
+        if 1 in self.lens:
+            for i, ch in enumerate(clean):
+                key = fold_char(ch)
+                if len(key) == 1 and one_char_name_spot(clean, i) and self._digest(key) in self.hashes:
+                    out.append((i, i + 1))
+        return out
+
     def _digest_uncached(self, sub: str) -> bytes:
         if self._hasher is None:
             self._hasher = deleted_name_hasher(self.employer_id)
@@ -555,7 +626,8 @@ class DeletedNames:
 
     def _hit_piece(self, piece: str) -> bool:
         # 받침 자리가 애매한 낱자모·'rn'은 여러 갈래(textnorm.fold_variants)를 모두 대조한다.
-        return any(self._hit_folded(folded) for folded, _, _ in fold_variants(piece)) or self._hit_single(piece)
+        return (any(self._hit_folded(folded) for folded, _, _ in fold_variants(piece, gate=True))
+                or self._hit_single(piece))
 
     def _match_at(self, folded: str, generic: list[tuple[int, int]], i: int, n: int) -> bool:
         if i + n > len(folded):
@@ -596,6 +668,8 @@ class DeletedNames:
     def hit_text(self, text: str, blank: re.Pattern | None = None) -> bool:
         if not self.hashes or not text:
             return False
+        if self.stale:
+            return bool(text.strip())  # 시크릿 교체로 대조할 수 없다 — 모든 글을 걸린 것으로 본다(fail-closed)
         memo_key = text if blank is None else f"{blank.pattern}\x00{text}"
         cached = self._memo.get(memo_key)
         if cached is not None:
@@ -637,6 +711,11 @@ def record_deleted_names(db: Session, employer_id: str, names: Iterable[str]) ->
     """
     keys = deleted_name_keys(names)
     have = set(db.scalars(select(DeletedNameKey.key_hmac).where(DeletedNameKey.employer_id == employer_id)).all())
+    check = DeletedNames.keycheck(employer_id)
+    if check not in have:
+        # 묘비 키 세대 확인값(시크릿 교체를 알아보는 데 쓴다 — _KEYCHECK_MATERIAL 참고). 사업장마다 한 행.
+        have.add(check)
+        db.add(DeletedNameKey(employer_id=employer_id, key_len=_KEYCHECK_LEN, key_hmac=check, key_prefix=None))
     for key_len, h, prefix in DeletedNames.rows_for(employer_id, keys):
         if h in have:
             continue
@@ -723,6 +802,24 @@ class Pseudonymizer:
         self._info: dict[str, _AliasInfo] = {}   # 별칭 글자("A") → 정보
         self._written: set[str] = set()          # 본문에 이미 있던 별칭 모양의 글자(대문자)
         self._name_keys = set(self.matcher.keys) | set(self.matcher.single_keys)
+        # 가리기 전 원문에서 '현재 이름 자리 밖으로 뻗은' 묘비 키를 봤는지(mask 참고). 게이트가 함께 본다.
+        self._deleted_pre = False
+        # 호출한 쪽이 이 요청의 AI 호출을 막아 둔 사유(예: 직무에 '삭제된 이름이 남음' 플래그 — hold 참고).
+        self.hold_reason: str | None = None
+
+    def hold(self, reason: str) -> None:
+        """이 요청의 모든 AI 호출을 막는다(ai_gateway가 본다).
+
+        왜: 이름 확인 플래그가 켜진 직무·단계는 묘비 대조와 상관없이 막아야 한다 — 시크릿을 바꿔 묘비가 맞지 않게 되면
+        화면은 'AI 기능이 꺼져 있습니다'인데 실제로는 이름이 그대로 나갔다(5차 검증 라운드 4-2). 메모의
+        note_review_pending과 같은 방식이다. Google TTS는 단계마다 따로 막는다(main._speech).
+        """
+        self.hold_reason = reason
+
+    @property
+    def deleted_stale(self) -> bool:
+        """묘비가 지금 시크릿과 맞지 않는지(시크릿 교체). 이때 플래그는 다시 계산하지 않는다(켜진 채 둔다)."""
+        return bool(self.deleted is not None and self.deleted.stale)
 
     @property
     def _produced(self) -> set[str]:
@@ -785,6 +882,17 @@ class Pseudonymizer:
         self._note_written(clean, spans)
         if not spans:
             return clean
+        if self.deleted and not self._deleted_pre:
+            # 삭제된 이름이 남은 근로자 이름 조각을 품으면("박나라" — 남은 최나라의 '나라') 그 조각이 먼저 별칭이 되어
+            # 가린 글에는 삭제된 전체 이름이 없다. 그래서 게이트가 놓치고 '박근로자 A가'가 나갔다(라운드 4-2). 가리기
+            # 전 원문에서 묘비와 대조해, 맞은 자리가 현재 이름 자리를 품고 더 길면 삭제된 이름으로 본다. 현재 이름 자리
+            # 안에 든 자리("김민지" 속 삭제된 '민지')와 걸쳐만 있는 자리("수민지" — 남은 '수민'과 삭제된 '민지')는 현재
+            # 이름으로 가려 보낸다(예전과 같다). 현재 이름과 겹치지 않는 자리는 가린 글에 그대로 남아 게이트가 본다.
+            cur = [(s, e) for s, e, _ in spans]
+            for hs, he in self.deleted.hit_ranges(clean):
+                if any(hs <= s and e <= he and (hs, he) != (s, e) for s, e in cur):
+                    self._deleted_pre = True
+                    break
         starts = {s for s, _, _ in spans}
         out: list[str] = []
         placed: list[tuple[str, int, int, int]] = []  # (별칭, 자리 번호, 가린 글에서 별칭 시작, 끝)
@@ -1016,7 +1124,7 @@ class Pseudonymizer:
         """obj(이미 가린 페이로드)에 삭제된 근로자 이름 키가 남아 있는지(HMAC 묘비 대조). 이름도 id도 돌려주지 않는다."""
         if not self.deleted:
             return False
-        return self.deleted.hit(obj, self._blank())
+        return self._deleted_pre or self.deleted.hit(obj, self._blank())
 
     def _fresh(self) -> "Pseudonymizer":
         """같은 명단·묘비로 별칭 상태만 새로 시작하는 복사본(검사용 가리기가 이 요청의 별칭 배정을 건드리지 않게)."""
@@ -1028,6 +1136,8 @@ class Pseudonymizer:
         p._info = {}
         p._written = set()
         p._name_keys = self._name_keys
+        p._deleted_pre = False
+        p.hold_reason = None
         return p
 
     def mentions_deleted(self, obj: Any) -> bool:

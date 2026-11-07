@@ -303,16 +303,38 @@ def _task_out(task: Task) -> TaskOut:
                    business_type=task.business_type or "", work_environment=task.work_environment or "")
 
 
-def _speech(masker: Pseudonymizer, text: str, employer_id: str) -> str | None:
+def _speech(masker: Pseudonymizer, text: str, employer_id: str, review_pending: bool = False) -> str | None:
     """단계 문장의 음성 파일(상대 키). 실명(현재 이름·삭제된 이름)이 든 문장은 Google TTS로 보내지 않고 None을 돌려준다.
 
     왜: 가리기는 AI 하네스 경로에만 있었고, 단계 문장은 실명 그대로 Google TTS(해외)로 나갔다(5차 검증 라운드 3).
     TTS는 근로자가 들을 문장이라 별칭으로 바꿔 보낼 수 없다. 음성 파일이 없으면 근로자 화면이 브라우저 음성합성
     (기기 안에서 읽음)으로 대신 읽는다(WorkerPage.playStep).
+    review_pending: 이 단계에 '삭제된 근로자 이름이 남음' 플래그가 켜져 있다. 묘비 대조와 상관없이 보내지 않는다 —
+    시크릿 교체로 묘비가 맞지 않게 되면 플래그만이 이름이 남았다는 근거다(5차 검증 라운드 4-2).
     """
+    if review_pending:
+        ai_gateway.speech_held("review-pending")
+        return None
     if not ai_gateway.speech_allowed(masker, text):
         return None
     return synthesize_tts(text, employer_id)
+
+
+def _hold_for_review(masker: Pseudonymizer, task: Task, step: "Step | None" = None,
+                     all_steps: bool = False) -> Pseudonymizer:
+    """이름 확인 플래그가 켜진 직무·단계의 글이 든 AI 요청을 막는다(묘비 대조와 상관없이 — Pseudonymizer.hold).
+
+    직무 칸(제목·원문·업종·환경)은 이 직무의 모든 AI 요청 맥락에 들어가므로 직무 플래그가 켜지면 늘 막는다.
+    단계 플래그는 그 단계 글이 들어가는 요청(그 단계의 그림 후보, 모든 단계를 보내는 코칭)만 막는다.
+    """
+    pending = bool(task.name_review_pending)
+    if step is not None and step.name_review_pending:
+        pending = True
+    if all_steps and any(s.name_review_pending for s in task.steps):
+        pending = True
+    if pending:
+        masker.hold("review-pending")
+    return masker
 
 
 def _task_fields(task: Task) -> dict:
@@ -331,6 +353,10 @@ def _refresh_task_review(task: Task, masker: Pseudonymizer, only_add: bool = Fal
       (사업주가 고칠 길이 없고, 남겨 두면 그 직무의 모든 AI 요청이 막힌다).
     - 이름이 남은 단계의 음성(mp3)에도 그 이름이 들어 있다. 소유 레코드를 떼어 호출한 쪽이 바로 지우게 한다.
     """
+    if masker.deleted_stale:
+        # 시크릿 교체로 묘비를 대조할 수 없다. 새 키로 다시 계산하면 이름이 남은 글의 플래그가 꺼지거나(묘비가 안 맞음)
+        # 모든 글에 켜진다. 켜진 플래그는 그대로 둔다 — 그동안 이 사업장의 AI·TTS는 낡은 묘비 게이트가 모두 막는다.
+        return []
     if (task.job or "").strip() and masker.mentions_deleted(task.job):
         task.job = ""
     if not (only_add and task.name_review_pending):
@@ -585,7 +611,10 @@ def update_worker(worker_id: str, payload: WorkerUpdate, request: Request,
     if payload.note is not None:
         worker.note = payload.note.strip()
         # 메모에 삭제된 근로자 이름이 남았는지 다시 본다. 고쳤으면 플래그가 풀려 메모가 다시 AI로 갈 수 있다.
-        worker.note_review_pending = employer_pseudonymizer(db, user["sub"]).mentions_deleted(worker.note)
+        # 시크릿 교체로 묘비가 낡았으면 다시 계산하지 않는다(_refresh_task_review와 같은 이유).
+        note_masker = employer_pseudonymizer(db, user["sub"])
+        if not note_masker.deleted_stale:
+            worker.note_review_pending = note_masker.mentions_deleted(worker.note)
     if payload.ai_note_allowed is not None:
         worker.ai_note_allowed = payload.ai_note_allowed
     record_access(db, request, user, "worker.update", worker.id, commit=False)
@@ -1190,7 +1219,10 @@ def add_step(task_id: str, payload: StepCreate, db: Session = Depends(get_db),
     # 직무 생성 때와 같은 맥락으로 검색해야 나중에 추가한 단계만 다른 그림이 붙지 않는다.
     # 검색어·맥락은 AI 하네스(→ 임베딩 API)로 가므로 근로자 실명을 별칭으로 바꿔 보낸다.
     # 문장을 먼저 가린 뒤 검색어를 뽑는다(_terms_from_masked 참고).
-    masker = employer_pseudonymizer(db, user["sub"])
+    masker = _hold_for_review(employer_pseudonymizer(db, user["sub"]), task)
+    pending = masker.mentions_deleted(sentence)
+    if pending:
+        masker.hold("review-pending")
     context = masker.mask_obj(_task_context(task, sentence, action_type))
     sym = _pick_symbol(masker, _terms_from_masked(context["sentence"]), context=context)
     next_order = max((s.order_index for s in task.steps), default=0) + 1
@@ -1200,8 +1232,8 @@ def add_step(task_id: str, payload: StepCreate, db: Session = Depends(get_db),
         symbol_url=sym.get("image_url"),
         symbol_source=sym.get("source", "fallback"),
         needs_fallback=sym.get("needs_fallback", True),
-        tts_media_id=_tts_media_id(db, user["sub"], _speech(masker, sentence, user["sub"])),
-        name_review_pending=masker.mentions_deleted(sentence),
+        tts_media_id=_tts_media_id(db, user["sub"], _speech(masker, sentence, user["sub"], review_pending=pending)),
+        name_review_pending=pending,
     ))
     db.commit()
     db.refresh(task)
@@ -1305,12 +1337,15 @@ def update_step(task_id: str, step_id: str, payload: StepUpdate,
         step.sentence = payload.sentence
         if step.tts_media_id:
             released.append(step.tts_media_id)
-        step.tts_media_id = _tts_media_id(db, user["sub"], _speech(masker, payload.sentence, user["sub"]))
+        # 사업주가 문장을 고치면 '삭제된 근로자 이름이 남음' 플래그를 다시 계산한다(고쳤으면 풀린다). 음성 합성보다 먼저
+        # 계산해 켜진 단계는 Google로 보내지 않는다. 시크릿 교체로 묘비가 낡았으면 다시 계산하지 않는다(켜진 채 둔다).
+        if not masker.deleted_stale:
+            step.name_review_pending = masker.mentions_deleted(step.sentence)
+        step.tts_media_id = _tts_media_id(db, user["sub"], _speech(
+            masker, payload.sentence, user["sub"], review_pending=bool(step.name_review_pending)))
         # 저장된 symbol_query는 옛 문장에 묶여 있다. 비우면 후보 조회가 새 문장에서
         # 검색어를 다시 뽑는다.
         step.symbol_query = ""
-        # 사업주가 문장을 고치면 '삭제된 근로자 이름이 남음' 플래그를 다시 계산한다(고쳤으면 풀린다).
-        step.name_review_pending = masker.mentions_deleted(step.sentence)
     # 확인과 커밋 사이에 다른 요청의 release()가 레코드를 지우지 못하게 커밋 직전에 같은 트랜잭션에서 잠근다
     # (media.claim). TTS 합성(네트워크 호출) 뒤에 잠그는 이유: SQLite 쓰기 잠금은 DB 전체라, 합성 동안 쥐고 있으면
     # 다른 모든 쓰기가 기다린다. 이미 지워졌으면 붙이지 않는다 — 400(남의 것)과 구분해 409로 다시 시도하게 한다.
@@ -1353,7 +1388,7 @@ def step_symbol_candidates(task_id: str, step_id: str, db: Session = Depends(get
     if step is None or step.task_id != task_id:
         raise HTTPException(status_code=404, detail="단계를 찾을 수 없습니다.")
 
-    masker = employer_pseudonymizer(db, user["sub"])
+    masker = _hold_for_review(employer_pseudonymizer(db, user["sub"]), task, step)
     context = masker.mask_obj(_task_context(task, step.sentence, step.action_type))
     symbols = ai_gateway.map_symbols(
         masker,
@@ -1422,7 +1457,8 @@ def publish_task(task_id: str, db: Session = Depends(get_db),
     masker = employer_pseudonymizer(db, user["sub"])
     for step in task.steps:
         if not step.tts_media_id and (step.sentence or "").strip():
-            step.tts_media_id = _tts_media_id(db, user["sub"], _speech(masker, step.sentence, user["sub"]))
+            step.tts_media_id = _tts_media_id(db, user["sub"], _speech(
+                masker, step.sentence, user["sub"], review_pending=bool(step.name_review_pending)))
     db.commit()
     db.refresh(task)
     return _task_out(task)
@@ -1755,7 +1791,7 @@ def task_coaching(task_id: str, request: Request, worker_id: str | None = None,
     consented = workers_with_active_consent(db, included)
     allow_llm = all(w in consented for w in included)
 
-    masker = employer_pseudonymizer(db, user["sub"])
+    masker = _hold_for_review(employer_pseudonymizer(db, user["sub"]), task, all_steps=True)
     steps_payload = []
     for s in task.steps:
         log = logs_by_step.get(s.id)
