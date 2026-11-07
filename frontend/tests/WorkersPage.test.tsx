@@ -164,19 +164,26 @@ describe("WorkersPage — 개인정보(동의·메모·내보내기·삭제)", (
     await waitFor(() => expect(screen.queryByText("김근로")).not.toBeInTheDocument());
   });
 
-  it("삭제 확인 문구는 직무 문장 속 이름이 남는다고 알리고, 삭제 뒤 이름이 남은 직무를 보여 준다", async () => {
+  // 왜: 4차 검증 보완부터 서버가 삭제할 때 직무 글·다른 근로자 메모 속 이름을 '근로자'로 바꾼다(delete_worker).
+  // 예전 문구("지워지지 않아요")는 사실과 달라졌으므로, 바뀐 안내와 needs_review 경고를 확인한다.
+  it("삭제 확인 문구는 직무 글 속 이름이 '근로자'로 바뀐다고 알리고, 삭제 뒤 바꾼 직무·메모·확인 필요를 보여 준다", async () => {
     const user = userEvent.setup();
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     deleteWorker.mockResolvedValue({
-      ok: true, wal_checkpointed: true, name_mentions: [{ task_id: "t1", title: "김근로 포장 직무" }],
+      ok: true, wal_checkpointed: true, name_mentions: [
+        { task_id: "t1", title: "근로자 포장 직무", needs_review: true },
+        { worker_id: "w1", field: "note", needs_review: false },
+      ],
     });
     render(<WorkersPage />);
     await user.click(await screen.findByRole("button", { name: "근로자 김근로 삭제" }));
 
-    expect(confirm.mock.calls[0][0]).toMatch(/직무 문장에 적은 이름은 지워지지 않아요/);
+    expect(confirm.mock.calls[0][0]).toMatch(/이름은 '근로자'로 바뀌어요/);
     const notice = await screen.findByRole("status");
-    expect(notice).toHaveTextContent("직무 1개에 남아 있어요");
-    expect(notice).toHaveTextContent("김근로 포장 직무");
+    expect(notice).toHaveTextContent("이름이 적힌 직무를 확인해 주세요");
+    expect(notice).toHaveTextContent("근로자 포장 직무");
+    expect(notice).toHaveTextContent("다른 근로자 메모에 적힌 이름도 바꿨어요");
+    expect(notice).toHaveTextContent("그대로 둔 자리가 있어요");
   });
 
   it("일반 낱말과 같은 이름이면 경고를 보여 준다", async () => {
@@ -184,7 +191,15 @@ describe("WorkersPage — 개인정보(동의·메모·내보내기·삭제)", (
       { id: "w9", display_name: "하나", access_code_hint: "34", access_code_length: 6, name_ambiguous: true },
     ]);
     render(<WorkersPage />);
-    expect(await screen.findByText(/이름이 일반 낱말과 같아요/)).toBeInTheDocument();
+    expect(await screen.findByText(/이름이 일반 낱말과 같아 AI로 보낼 때/)).toBeInTheDocument();
+  });
+
+  it("예전에 만든 한 글자 이름이면 두 글자 이상으로 바꾸라고 알린다", async () => {
+    listWorkers.mockResolvedValue([
+      { id: "w8", display_name: "솔", access_code_hint: "34", access_code_length: 6, name_ambiguous: true },
+    ]);
+    render(<WorkersPage />);
+    expect(await screen.findByText(/한 글자 이름은 AI로 보낼 때 다 가리지 못해요/)).toBeInTheDocument();
   });
 
   it("보호자 동의를 기록하면 AI 처리 동의가 '기록됨'으로 바뀐다", async () => {
