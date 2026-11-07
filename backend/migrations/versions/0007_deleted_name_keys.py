@@ -8,6 +8,8 @@ Create Date: 2026-11-07
 삭제 뒤 그 이름이 AI로 그대로 나갔고(명단에서 빠져 게이트도 몰랐다), (2) 그 밖의 이름은 낱말 경계를 넘어 사업주 글을
 영구히 망가뜨렸다('컵도 현장' → '컵근로자장'). 이 리비전은
 1. deleted_name_keys: 삭제한 근로자의 가림 키를 HMAC으로만 남긴다(평문 없음). 최종 게이트가 이것과 대조한다.
+   key_prefix는 키 앞 두 글자의 HMAC이다 — 게이트가 글의 위치마다 두 글자 HMAC 하나로 후보 자리를 고른 뒤에만
+   전체 길이를 대조하게 해, 묘비가 많아도 글 길이에 비례하는 시간으로 끝난다(라운드 4-1 성능 지적).
 2. tasks.name_review_pending, steps.name_review_pending, workers.note_review_pending: 글에 삭제된 이름이 남아 사업주가
    고쳐야 하는 행(이름 없는 플래그). 기존 행은 모두 false로 시작한다.
 
@@ -43,8 +45,13 @@ def upgrade() -> None:
             sa.Column("employer_id", sa.String(), sa.ForeignKey("employers.id"), nullable=False),
             sa.Column("key_len", sa.Integer(), nullable=False),
             sa.Column("key_hmac", sa.String(), nullable=False),
+            sa.Column("key_prefix", sa.String(), nullable=True),
             sa.Column("created_at", sa.DateTime(), nullable=False),
         )
+    if "key_prefix" not in _columns(bind, "deleted_name_keys"):
+        # 이 리비전의 앞선 초안(key_prefix 없음)으로 만든 표에도 붙인다. 예전 행은 None — 게이트가 전체를 훑는다.
+        with op.batch_alter_table("deleted_name_keys") as batch:
+            batch.add_column(sa.Column("key_prefix", sa.String(), nullable=True))
     indexes = {i["name"] for i in sa.inspect(bind).get_indexes("deleted_name_keys")}
     if "ix_deleted_name_keys_employer_id" not in indexes:
         op.create_index("ix_deleted_name_keys_employer_id", "deleted_name_keys", ["employer_id"])

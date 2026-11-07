@@ -59,7 +59,9 @@ from database import checkpoint_wal, get_db
 from models import (Assignment, Employer, MediaFile, PerformanceLog, Step, Task, Worker, WorkerConsent,
                     WorkerNameHistory)
 from privacy import (
+    DeletedNames,
     Pseudonymizer,
+    employer_people,
     employer_pseudonymizer,
     name_key,
     record_deleted_names,
@@ -318,8 +320,11 @@ def _task_fields(task: Task) -> dict:
             "business_type": task.business_type or "", "work_environment": task.work_environment or ""}
 
 
-def _refresh_task_review(task: Task, masker: Pseudonymizer) -> list[str]:
+def _refresh_task_review(task: Task, masker: Pseudonymizer, only_add: bool = False) -> list[str]:
     """직무와 단계의 '삭제된 근로자 이름이 남음' 플래그를 다시 계산한다. 떼어 낸 TTS media id들을 돌려준다(커밋 뒤 release).
+
+    only_add: 근로자 삭제 직후처럼 masker에 '이번에 새로 생긴 묘비'만 실은 경우. 이미 켜진 플래그는 그대로 두고 새로
+    걸린 행만 켠다(묘비는 늘기만 하고 남은 명단은 줄기만 하므로, 켜진 플래그가 삭제 때문에 꺼질 일은 없다).
 
     판정은 최종 게이트와 같다(현재 명단으로 먼저 가린 뒤 묘비 대조 — Pseudonymizer.mentions_deleted).
     - Task.job은 LLM이 지은 직무명(그림 검색의 약한 힌트)이라 사업주 글이 아니다. 삭제된 이름이 들어 있으면 비운다
@@ -328,10 +333,12 @@ def _refresh_task_review(task: Task, masker: Pseudonymizer) -> list[str]:
     """
     if (task.job or "").strip() and masker.mentions_deleted(task.job):
         task.job = ""
-    task.name_review_pending = masker.mentions_deleted(_task_fields(task))
+    if not (only_add and task.name_review_pending):
+        task.name_review_pending = masker.mentions_deleted(_task_fields(task))
     stale: list[str] = []
     for step in task.steps:
-        step.name_review_pending = masker.mentions_deleted([step.sentence or "", step.symbol_query or ""])
+        if not (only_add and step.name_review_pending):
+            step.name_review_pending = masker.mentions_deleted([step.sentence or "", step.symbol_query or ""])
         if step.name_review_pending and step.tts_media_id:
             stale.append(step.tts_media_id)
             step.tts_media_id = None
@@ -766,7 +773,7 @@ def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db
     worker = _owned_worker(worker_id, user["sub"], db)
     names = [worker.display_name, *db.scalars(select(WorkerNameHistory.name).where(
         WorkerNameHistory.worker_id == worker_id)).all()]
-    record_deleted_names(db, user["sub"], names)
+    new_keys = record_deleted_names(db, user["sub"], names)
     assignment_ids = [a.id for a in db.scalars(
         select(Assignment).where(Assignment.worker_id == worker_id)
     ).all()]
@@ -777,7 +784,7 @@ def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db
     db.execute(delete(WorkerNameHistory).where(WorkerNameHistory.worker_id == worker_id))
     db.delete(worker)
     db.flush()
-    name_mentions, stale_tts = _flag_deleted_names(db, user["sub"])
+    name_mentions, stale_tts = _flag_deleted_names(db, user["sub"], new_keys)
     record_access(db, request, user, "worker.delete", worker_id, commit=False)
     db.commit()
     media.release(db, stale_tts, unlink_tts=True)
@@ -786,20 +793,25 @@ def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db
             "names_scrubbed": False}
 
 
-def _flag_deleted_names(db: Session, employer_id: str) -> tuple[list[dict], list[str]]:
-    """사업장의 직무·단계·근로자 메모에서 삭제된 근로자 이름이 남은 행에 플래그를 다시 매긴다. 커밋은 호출한 쪽이 한다.
+def _flag_deleted_names(db: Session, employer_id: str, new_keys: set[str]) -> tuple[list[dict], list[str]]:
+    """사업장의 직무·단계·근로자 메모에서 방금 지운 근로자 이름이 남은 행에 플래그를 켠다. 커밋은 호출한 쪽이 한다.
+
+    성능: 예전에는 묘비 전체로 모든 행을 다시 계산해, 묘비가 많은 사업장에서 삭제 한 번이 수 분 걸렸다(라운드 4-1:
+    직무 200개에 166초). 이미 켜진 플래그는 그대로 두고(묘비는 늘기만 한다), 꺼진 행만 '이번에 새로 생긴 묘비 키'
+    (new_keys — 이 요청 안의 평문, 저장하지 않는다)로 본다.
 
     판정은 최종 게이트와 같다: 남은 근로자 명단으로 먼저 가린 뒤 묘비와 대조한다. 그래서 남은 근로자 이름 안에 든
     자리("김민지" 속 삭제된 '민지')는 걸리지 않는다. 글은 바꾸지 않는다.
     돌려주는 것: (확인이 필요한 직무·메모 목록, 이름이 든 단계라 떼어 낸 TTS media id들 — 커밋 뒤 media.release)
     직무 항목은 {task_id, title, needs_review: true}, 메모 항목은 {worker_id, field: "note", needs_review: true}다.
     """
-    masker = employer_pseudonymizer(db, employer_id)
+    masker = Pseudonymizer(employer_people(db, employer_id),
+                           deleted=DeletedNames(employer_id, DeletedNames.rows_for(employer_id, new_keys)))
     mentions: list[dict] = []
     stale_tts: list[str] = []
     tasks = db.scalars(select(Task).where(Task.employer_id == employer_id).order_by(Task.created_at)).all()
     for task in tasks:
-        stale_tts.extend(_refresh_task_review(task, masker))
+        stale_tts.extend(_refresh_task_review(task, masker, only_add=True))
         if task.name_review_pending or any(s.name_review_pending for s in task.steps):
             mentions.append({"task_id": task.id, "title": task.title, "needs_review": True})
     # 다른 근로자의 메모(Worker.note)에는 "김민지와 같이 일하면 안정됨"처럼 동료 이름이 들어가기 쉽다. 플래그가 켜진
@@ -807,7 +819,8 @@ def _flag_deleted_names(db: Session, employer_id: str) -> tuple[list[dict], list
     others = db.scalars(select(Worker).where(Worker.employer_id == employer_id)
                         .order_by(Worker.created_at, Worker.id)).all()
     for other in others:
-        other.note_review_pending = masker.mentions_deleted(other.note or "")
+        if not other.note_review_pending:
+            other.note_review_pending = masker.mentions_deleted(other.note or "")
         if other.note_review_pending:
             mentions.append({"worker_id": other.id, "field": "note", "needs_review": True})
     return mentions, stale_tts

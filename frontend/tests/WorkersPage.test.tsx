@@ -50,15 +50,15 @@ describe("WorkersPage — 접속 코드", () => {
   it("코드를 비워 두면 서버가 만든 코드를 보여준다", async () => {
     const user = userEvent.setup();
     createWorker.mockResolvedValue({
-      id: "w2", display_name: "박알바", access_code: "482913", access_code_hint: "13", access_code_length: 6,
+      id: "w2", display_name: "박서준", access_code: "482913", access_code_hint: "13", access_code_length: 6,
     });
     render(<WorkersPage />);
     await screen.findByText("김근로");
 
-    await user.type(screen.getByLabelText("근로자 이름"), "박알바");
+    await user.type(screen.getByLabelText("근로자 이름"), "박서준");
     await user.click(screen.getByRole("button", { name: /추가/ }));
 
-    await waitFor(() => expect(createWorker).toHaveBeenCalledWith("박알바", undefined));
+    await waitFor(() => expect(createWorker).toHaveBeenCalledWith("박서준", undefined));
     expect(await screen.findByText(/접속 코드: 482913/)).toBeInTheDocument();
   });
 
@@ -67,11 +67,24 @@ describe("WorkersPage — 접속 코드", () => {
     render(<WorkersPage />);
     await screen.findByText("김근로");
 
-    await user.type(screen.getByLabelText("근로자 이름"), "박알바");
+    await user.type(screen.getByLabelText("근로자 이름"), "박서준");
     await user.type(screen.getByLabelText("접속 코드"), "56");
     await user.click(screen.getByRole("button", { name: /추가/ }));
 
     expect(await screen.findByText(/4~12자리 숫자/, { selector: "[role=alert]" })).toBeInTheDocument();
+    expect(createWorker).not.toHaveBeenCalled();
+  });
+
+  // 5차 검증 라운드 4-1: "민 팀장"·"Lee 민"은 사람들이 "민"으로 불러 AI로 보낼 때 가릴 수 없다(서버도 거절한다).
+  it.each(["민 팀장", "Lee 민", "박알바"])("한 글자 조각이 있는 이름(%s)은 서버에 보내지 않고 안내한다", async (name) => {
+    const user = userEvent.setup();
+    render(<WorkersPage />);
+    await screen.findByText("김근로");
+
+    await user.type(screen.getByLabelText("근로자 이름"), name);
+    await user.click(screen.getByRole("button", { name: /추가/ }));
+
+    expect(await screen.findByText(/한 글자 조각/, { selector: "[role=alert]" })).toBeInTheDocument();
     expect(createWorker).not.toHaveBeenCalled();
   });
 
@@ -127,11 +140,11 @@ describe("WorkersPage — 접속 코드", () => {
   it("새로 만든 근로자는 목록에도 전체 코드가 보인다", async () => {
     const user = userEvent.setup();
     createWorker.mockResolvedValue({
-      id: "w2", display_name: "박알바", access_code: "482913", access_code_hint: "13", access_code_length: 6,
+      id: "w2", display_name: "박서준", access_code: "482913", access_code_hint: "13", access_code_length: 6,
     });
     render(<WorkersPage />);
     await screen.findByText("김근로");
-    await user.type(screen.getByLabelText("근로자 이름"), "박알바");
+    await user.type(screen.getByLabelText("근로자 이름"), "박서준");
     await user.click(screen.getByRole("button", { name: /추가/ }));
 
     expect(await screen.findByRole("status")).toHaveTextContent("482913");
@@ -148,7 +161,7 @@ describe("WorkersPage — 근로자 추가 결과 위치", () => {
     createWorker.mockRejectedValue(new Error("이미 사용 중인 접속 코드입니다. 다른 코드를 입력해 주세요."));
     render(<WorkersPage />);
     await screen.findByText("김근로");
-    await user.type(screen.getByLabelText("근로자 이름"), "박알바");
+    await user.type(screen.getByLabelText("근로자 이름"), "박서준");
     await user.type(screen.getByLabelText("접속 코드"), "1234");
     await user.click(screen.getByRole("button", { name: /추가/ }));
 
@@ -160,13 +173,13 @@ describe("WorkersPage — 근로자 추가 결과 위치", () => {
     const user = userEvent.setup();
     render(<WorkersPage />);
     await screen.findByText("김근로");
-    await user.type(screen.getByLabelText("근로자 이름"), "박알바");
+    await user.type(screen.getByLabelText("근로자 이름"), "박서준");
     await user.type(screen.getByLabelText("접속 코드"), "56");
     await user.click(screen.getByRole("button", { name: /추가/ }));
     expect(addSection()).toContainElement(await screen.findByText(/4~12자리 숫자로 정해/));
 
     createWorker.mockResolvedValue({
-      id: "w2", display_name: "박알바", access_code: "482913", access_code_hint: "13", access_code_length: 6,
+      id: "w2", display_name: "박서준", access_code: "482913", access_code_hint: "13", access_code_length: 6,
     });
     await user.clear(screen.getByLabelText("접속 코드"));
     await user.click(screen.getByRole("button", { name: /추가/ }));

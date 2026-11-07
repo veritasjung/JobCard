@@ -39,6 +39,8 @@ from textnorm import (
     is_word_char,
     name_core,
     name_tokens,
+    rn_variant,
+    single_hangul_parts,
 )
 
 logger = logging.getLogger("jobcard.privacy")
@@ -99,15 +101,25 @@ _BRACKETED_RE = BRACKETED_RE
 # 갔고, LLM이 돌려준 '근로자'를 게이트가 실명으로 보고 막아 모든 단계가 폴백 그림이 됐다(5차 검증 라운드 3).
 _GENERIC_WORD = "근로자"
 
-# 한 글자 핵심 이름(예전 등록분: "민", "민(주방)", "민 B")을 '사람을 가리킨 자리'로 보는 뒤따름: 조사·호칭.
+# 한 글자 핵심 이름(예전 등록분: "민", "민(주방)", "민 B", "민 팀장")을 '사람을 가리킨 자리'로 보는 뒤따름.
 # 한 글자는 부분 문자열로 가릴 수 없어(거의 모든 문장에 걸린다) 단독 낱말일 때만 가렸더니 "민이 컵을"·"민한테"처럼
-# 조사가 붙은 꼴이 그대로 나갔다(5차 검증 라운드 3). 조사·호칭이 1~3개 이어진 뒤 낱말이 끝나는 자리도 가린다.
-_ONE_CHAR_TAILS = sorted({
-    "이", "가", "은", "는", "을", "를", "의", "에", "에게", "에게서", "한테", "한테서", "께", "께서", "도", "만", "와", "과",
-    "랑", "이랑", "하고", "야", "아", "이야", "예요", "이에요", "이요", "요", "처럼", "보다", "부터", "까지", "나", "이나",
-    "씨", "님", "선생님", "쌤", "언니", "오빠", "누나", "형", "이네", "네", "이는", "이도", "이가", "이를", "이랑",
-}, key=len, reverse=True)
-_ONE_CHAR_TAIL_RE = re.compile(rf"(?:{'|'.join(_ONE_CHAR_TAILS)}){{1,3}}(?![가-힣A-Za-z0-9])")
+# 조사가 붙은 꼴이 그대로 나갔다(5차 검증 라운드 3). 조사 목록 뒤에 낱말이 끝나야만 막던 규칙은 "민대리가"(직함이
+# 목록에 없음)·"민한테로"(끝의 '로')·"민이랑같이"(띄어 쓰지 않음)를 놓쳤다(라운드 4-1). 그래서 두 갈래로 본다.
+# - 두 글자 이상 조사·호칭·직함(_ONE_CHAR_LONG_TAILS): 뒤에 무엇이 붙든 이름 자리다("민한테로", "민대리가").
+# - 한 글자 조사(_ONE_CHAR_SHORT_TAILS): 1~3개 이어진 뒤 낱말이 끝나거나 긴 조사가 오면 이름 자리다("민이 컵을",
+#   "민도요"). "수도꼭지"의 '수'처럼 한 글자 조사 뒤에 다른 글자가 이어지는 낱말은 이름으로 보지 않는다.
+_ONE_CHAR_LONG_TAILS = tuple(sorted({
+    "에게", "에게서", "한테", "한테서", "께서", "이랑", "하고", "이야", "예요", "이에요", "이요", "처럼", "보다", "부터",
+    "까지", "이나", "이네", "이는", "이도", "이가", "이를", "이랑", "이한테", "이에게", "이하고", "이와", "이고", "이지",
+    "이었", "이였", "였", "으로", "이처럼", "이보다", "같이", "이랑은", "에게는", "한테는",
+    "씨", "님", "쌤", "선생", "언니", "오빠", "누나", "형님", "누님", "이모", "삼촌", "고모", "선배", "후배", "막내",
+    "대리", "과장", "팀장", "부장", "사장", "실장", "주임", "차장", "이사", "상무", "전무", "소장", "계장", "반장", "조장",
+    "점장", "원장", "대표", "기사", "매니저", "매니져", "사원", "직원", "알바", "담당", "팀원", "셰프", "쉐프", "주방장",
+}, key=len, reverse=True))
+_ONE_CHAR_SHORT_TAILS = frozenset({
+    "이", "가", "은", "는", "을", "를", "의", "에", "께", "도", "만", "와", "과", "랑", "야", "아", "요", "나", "네", "로",
+    "고", "형", "군", "양",
+})
 
 # 별칭 글자. 서로가 서로의 앞부분이 되지 않게(prefix-free) A..Y, 그다음 ZA..ZY, ZZA … 로 늘린다.
 # 예전에는 A..Z 다음 AA, AB …를 써서 'A'가 'AB'의 앞부분이었다. mask가 "근로자 A B조"로 띄워 보내도 LLM이 공백을
@@ -208,6 +220,12 @@ def _name_part_keys(name: str) -> tuple[str, ...]:
         for v in contracted_variants(k):
             if v != full and v not in keys and v not in _GENERIC_NAMES:
                 keys.append(v)
+    # 'rn'이 든 라틴 이름은 'm'으로 쓴 꼴도 키로 둔다("Arnold" ↔ "Amold"). 본문 쪽은 textnorm.fold_variants가 'rn' → 'm'
+    # 갈래를 따로 본다(라운드 4-1: "Srnith"가 Smith로 읽히는데 빠져나갔다).
+    for k in [full, *keys]:
+        v = rn_variant(k)
+        if v and v != full and v not in keys and len(v) >= MIN_NAME_LEN and v not in _GENERIC_NAMES:
+            keys.append(v)
     return tuple(keys)
 
 
@@ -246,8 +264,8 @@ def is_ambiguous_name(name: str) -> bool:
     key = fold(name or "")
     if key in COMMON_WORD_NAMES or 0 < len(key) < MIN_NAME_LEN:
         return True
-    if 0 < len(name_core(name or "")) < MIN_NAME_LEN:
-        return True  # 예전에 등록된 한 글자 핵심 이름("민(주방)") — 단독·조사 결합 자리만 가릴 수 있다
+    if 0 < len(name_core(name or "")) < MIN_NAME_LEN or single_hangul_parts(name or ""):
+        return True  # 예전에 등록된 한 글자 핵심 이름("민(주방)", "민 팀장") — 단독·조사 결합 자리만 가릴 수 있다
     if any(k in COMMON_WORD_NAMES for k in name_part_keys(name or "")):
         return True
     clean = clean_display_name(name)
@@ -282,13 +300,41 @@ def _occurs_as_name(folded: str, key: str, spans: list[tuple[int, int]]) -> bool
     return False
 
 
+def _word_ends(clean: str, j: int) -> bool:
+    return j >= len(clean) or not is_word_char(clean[j])
+
+
 def one_char_name_spot(clean: str, i: int) -> bool:
-    """clean[i]가 한 글자 이름으로 쓰인 자리인지: 앞이 낱말 글자가 아니고, 뒤가 낱말 글자가 아니거나 조사·호칭 뒤 낱말이 끝난다."""
+    """clean[i]가 한 글자 이름으로 쓰인 자리인지.
+
+    앞이 낱말 글자가 아니고(구분자 ㆍ·ー·ㅡ·一도 경계로 본다 — textnorm.is_word_char), 뒤가 (1) 낱말 끝, (2) 두 글자
+    이상 조사·호칭·직함(뒤에 무엇이 붙든), (3) 한 글자 조사 1~3개 뒤 낱말 끝이나 (2) 중 하나면 이름 자리다.
+    """
     if i > 0 and is_word_char(clean[i - 1]):
         return False
-    if i + 1 >= len(clean) or not is_word_char(clean[i + 1]):
+    j = i + 1
+    if _word_ends(clean, j):
         return True
-    return _ONE_CHAR_TAIL_RE.match(clean, i + 1) is not None
+    # 이름 바로 뒤에 붙은 숫자·라틴 꼬리표 한 덩어리("민1 씨", "민B가")는 구별 표시다 — 그 뒤를 본다(라운드 4-1).
+    k = j
+    while k < len(clean) and unicodedata.normalize("NFKC", clean[k]).isdigit():
+        k += 1
+    tag = unicodedata.normalize("NFKC", clean[k]) if k == j and k < len(clean) else ""
+    if tag.isascii() and tag.isalpha():
+        k += 1
+    if k > j:
+        if _word_ends(clean, k):
+            return True
+        j = k
+    for _ in range(3):
+        if any(clean.startswith(t, j) for t in _ONE_CHAR_LONG_TAILS):
+            return True
+        if j >= len(clean) or clean[j] not in _ONE_CHAR_SHORT_TAILS:
+            return False
+        j += 1
+        if _word_ends(clean, j):
+            return True
+    return False
 
 
 class _Person:
@@ -334,6 +380,12 @@ class NameMatcher:
                 core = name_core(name)
                 if len(core) == 1 and core not in _GENERIC_NAMES:
                     self.single_keys.setdefault(core, label)
+                # "민 팀장"·"민AB"·"Lee 민"처럼 핵심은 두 글자 이상이지만 사람들이 부르는 조각이 한 글자인 예전 이름,
+                # "응우옌 반 안"처럼 한 글자 조각이 따로 불리는 이름도 그 한 글자를 같은 규칙으로 찾는다(라운드 4-1 —
+                # 앞의 꼴은 이제 schemas가 등록을 거절한다).
+                for part in single_hangul_parts(name):
+                    if part not in _GENERIC_NAMES:
+                        self.single_keys.setdefault(part, label)
         # 조각 키는 다른 사람의 등록 이름과 같으면 그 사람 것으로 둔다(등록 이름이 우선).
         self.keys = dict(self.full_keys)
         for k, label in part_keys.items():
@@ -428,70 +480,108 @@ def deleted_name_keys(names: Iterable[str]) -> set[str]:
         core = name_core(name)
         if len(core) == 1 and core not in _GENERIC_NAMES:
             keys.add(core)
+        keys.update(single_hangul_parts(name))
     return {k for k in keys if k and k not in _GENERIC_NAMES}
+
+
+# 묘비 키 앞 두 글자 HMAC의 입력 접두. 키 자체에는 NUL이 들어갈 수 없어 전체 키 HMAC과 겹치지 않는다.
+_PREFIX_TAG = "\x00prefix:"
+_PREFIX_LEN = MIN_NAME_LEN
+
+
+def _prefix_material(key: str) -> str:
+    return _PREFIX_TAG + key[:_PREFIX_LEN]
 
 
 class DeletedNames:
     """한 사업장의 삭제된 근로자 이름 묘비(HMAC 집합)와 그 대조.
 
-    hit(obj): obj(dict/list 안의 모든 문자열)를 비교 사본으로 접은 뒤, 묘비에 있는 키 길이 L마다 모든 길이-L 부분
-    문자열의 HMAC을 계산해 묘비와 대조한다. 길이 1(예전 한 글자 이름)은 단독 낱말·조사 결합 자리만 본다.
+    hit(obj): obj(dict/list 안의 모든 문자열)를 비교 사본으로 접은 뒤, 글의 각 위치에서 앞 두 글자 HMAC을 계산해 묘비의
+    key_prefix와 맞는 자리에서만 그 접두를 가진 키 길이들의 부분 문자열 HMAC을 대조한다. 길이 1(예전 한 글자 이름)은
+    단독 낱말·조사 결합 자리만 본다(one_char_name_spot).
     - 평문 이름 없이도 삭제된 이름을 알아본다. 해시는 사업장마다 다르다(auth.deleted_name_hasher).
     - 일반 낱말 '근로자' 안의 글자와 이번 요청에서 만든 별칭 자리는 보지 않는다(NameMatcher.leaks와 같은 경계).
-    - 글 길이가 수천 자여도 (길이 종류 수 × 글자 수)번의 HMAC이라 충분히 빠르다. 같은 부분 문자열은 한 번만 계산한다.
+    - 비용: 예전에는 (키 길이 종류 수 × 글자 수)번 HMAC이라, 긴 라틴 이름 300개(길이 38종)를 지운 사업장에서 3만 자
+      코칭 페이로드 하나에 20초가 걸렸다(라운드 4-1). 이제 글자 수만큼의 두 글자 HMAC(같은 두 글자는 한 번) + 맞은
+      자리의 대조뿐이다. key_prefix가 없는 예전 행의 길이만 예전처럼 전체를 훑는다.
     """
 
-    def __init__(self, employer_id: str, rows: Iterable[tuple[int, str]]):
+    def __init__(self, employer_id: str, rows: Iterable[tuple]):
         self.employer_id = employer_id
         self.hashes: set[bytes] = set()
         self.lens: set[int] = set()
-        for key_len, key_hmac in rows:
+        self._by_prefix: dict[bytes, set[int]] = {}
+        self._unindexed: set[int] = set()  # key_prefix가 없는 예전 행의 키 길이(2 이상)
+        for row in rows:
+            key_len, key_hmac = row[0], row[1]
+            key_prefix = row[2] if len(row) > 2 else None
             try:
                 self.hashes.add(bytes.fromhex(key_hmac))
-            except ValueError:
+                n = int(key_len)
+            except (TypeError, ValueError):
                 continue
-            self.lens.add(int(key_len))
+            self.lens.add(n)
+            if n < MIN_NAME_LEN:
+                continue
+            try:
+                self._by_prefix.setdefault(bytes.fromhex(key_prefix), set()).add(n)
+            except (TypeError, ValueError):
+                self._unindexed.add(n)
         self._hasher = None
         self._memo: dict[str, bool] = {}
-        self._digests: dict[str, bytes] = {}
+        # 같은 부분 문자열의 HMAC은 한 번만 계산한다. 크기를 넘으면 오래된 것부터 버린다(LRU) — 예전에는 20만 개에서
+        # 더 담지 않아, 캐시가 찬 뒤에는 모든 부분 문자열을 다시 해시했다.
+        self._digest = lru_cache(maxsize=200_000)(self._digest_uncached)
+
+    @staticmethod
+    def rows_for(employer_id: str, keys: Iterable[str]) -> list[tuple[int, str, str | None]]:
+        """평문 키들 → (key_len, key_hmac, key_prefix) 행. 저장(record_deleted_names)·검사용 생성이 같은 규칙을 쓴다."""
+        digest = deleted_name_hasher(employer_id)
+        return [(len(k), digest(k).hex(), digest(_prefix_material(k)).hex() if len(k) >= MIN_NAME_LEN else None)
+                for k in sorted(keys)]
 
     @classmethod
     def from_names(cls, employer_id: str, names: Iterable[str]) -> "DeletedNames":
         """평문 이름에서 바로 만든다(테스트·삭제 직전 계산용). 저장은 record_deleted_names가 한다."""
-        digest = deleted_name_hasher(employer_id)
-        return cls(employer_id, [(len(k), digest(k).hex()) for k in deleted_name_keys(names)])
+        return cls(employer_id, cls.rows_for(employer_id, deleted_name_keys(names)))
 
     def __bool__(self) -> bool:
         return bool(self.hashes)
 
-    def _digest(self, sub: str) -> bytes:
-        d = self._digests.get(sub)
-        if d is None:
-            if self._hasher is None:
-                self._hasher = deleted_name_hasher(self.employer_id)
-            d = self._hasher(sub)
-            if len(self._digests) < 200_000:
-                self._digests[sub] = d
-        return d
+    def _digest_uncached(self, sub: str) -> bytes:
+        if self._hasher is None:
+            self._hasher = deleted_name_hasher(self.employer_id)
+        return self._hasher(sub)
 
     def _hit_piece(self, piece: str) -> bool:
-        # 낱자모의 받침 자리가 애매하면 두 갈래(textnorm.fold_variants)를 모두 대조한다.
+        # 받침 자리가 애매한 낱자모·'rn'은 여러 갈래(textnorm.fold_variants)를 모두 대조한다.
         return any(self._hit_folded(folded) for folded, _, _ in fold_variants(piece)) or self._hit_single(piece)
 
+    def _match_at(self, folded: str, generic: list[tuple[int, int]], i: int, n: int) -> bool:
+        if i + n > len(folded):
+            return False
+        sub = folded[i:i + n]
+        if generic and sub in _GENERIC_WORD and _inside_generic(generic, i, i + n):
+            return False
+        return self._digest(sub) in self.hashes
+
     def _hit_folded(self, folded: str) -> bool:
+        if len(folded) < MIN_NAME_LEN:
+            return False
         generic = _generic_spans(folded)
-        for n in sorted(self.lens):
-            if n < MIN_NAME_LEN:
-                continue
+        if self._by_prefix:
+            for i in range(len(folded) - _PREFIX_LEN + 1):
+                lens = self._by_prefix.get(self._digest(_PREFIX_TAG + folded[i:i + _PREFIX_LEN]))
+                if lens and any(self._match_at(folded, generic, i, n) for n in lens):
+                    return True
+        for n in sorted(self._unindexed):
             seen: set[str] = set()
             for i in range(len(folded) - n + 1):
                 sub = folded[i:i + n]
                 if sub in seen:
                     continue
-                if generic and sub in _GENERIC_WORD and _inside_generic(generic, i, i + n):
-                    continue
                 seen.add(sub)
-                if self._digest(sub) in self.hashes:
+                if self._match_at(folded, generic, i, n):
                     return True
         return False
 
@@ -513,8 +603,9 @@ class DeletedNames:
         clean = clean_text(text)
         pieces = blank.split(clean) if blank is not None else [clean]
         result = any(self._hit_piece(piece) for piece in pieces)
-        if len(self._memo) < 10_000:
-            self._memo[memo_key] = result
+        if len(self._memo) >= 10_000:
+            self._memo.clear()
+        self._memo[memo_key] = result
         return result
 
     def hit(self, obj: Any, blank: re.Pattern | None = None) -> bool:
@@ -533,24 +624,25 @@ class DeletedNames:
 
 
 def load_deleted_names(db: Session, employer_id: str) -> DeletedNames:
-    rows = db.execute(select(DeletedNameKey.key_len, DeletedNameKey.key_hmac)
+    rows = db.execute(select(DeletedNameKey.key_len, DeletedNameKey.key_hmac, DeletedNameKey.key_prefix)
                       .where(DeletedNameKey.employer_id == employer_id)).all()
     return DeletedNames(employer_id, rows)
 
 
-def record_deleted_names(db: Session, employer_id: str, names: Iterable[str]) -> int:
-    """삭제할 근로자의 이름 키들을 묘비로 남긴다(평문 없이 HMAC만). 이미 있는 키는 건너뛴다. 커밋은 호출한 쪽이 한다."""
-    digest = deleted_name_hasher(employer_id)
+def record_deleted_names(db: Session, employer_id: str, names: Iterable[str]) -> set[str]:
+    """삭제할 근로자의 이름 키들을 묘비로 남긴다(평문 없이 HMAC만). 이미 있는 키는 건너뛴다. 커밋은 호출한 쪽이 한다.
+
+    돌려주는 것: 이번 근로자의 묘비 키(평문, 이 요청 안에서만 쓴다) — 근로자 삭제가 플래그를 다시 매길 때 '새로 생긴
+    키가 든 글'만 다시 보도록(_flag_deleted_names). 저장하지 않는다.
+    """
+    keys = deleted_name_keys(names)
     have = set(db.scalars(select(DeletedNameKey.key_hmac).where(DeletedNameKey.employer_id == employer_id)).all())
-    added = 0
-    for key in sorted(deleted_name_keys(names)):
-        h = digest(key).hex()
+    for key_len, h, prefix in DeletedNames.rows_for(employer_id, keys):
         if h in have:
             continue
         have.add(h)
-        db.add(DeletedNameKey(employer_id=employer_id, key_len=len(key), key_hmac=h))
-        added += 1
-    return added
+        db.add(DeletedNameKey(employer_id=employer_id, key_len=key_len, key_hmac=h, key_prefix=prefix))
+    return keys
 
 
 def _as_people(names) -> list[tuple[str | None, list[str]]]:

@@ -12,8 +12,10 @@
   개인정보 보호(Phase 0.2) — docs/privacy/data-map.md 참고.
 - (0004) MediaFile(사진·TTS 소유 레코드), Step.symbol_media_id/tts_media_id, Step.tts_audio_url 제거.
   파일은 단기 서명 URL로만 나간다(media.py). DB에는 URL이 아니라 media id와 상대 키만 둔다.
-- (0005) WorkerNameHistory(옛 표시 이름) — 이름을 바꾼 뒤에도 옛 실명을 가리기 위해.
-- (0006) DeletedNameKey(삭제한 근로자 이름 키의 HMAC 묘비), Task/Step.name_review_pending·Worker.note_review_pending
+- (0005) Worker.access_code_cipher(사업주 화면에 접속 코드 전체를 보여 주기 위한 암호문).
+- (0006) WorkerNameHistory(옛 표시 이름) — 이름을 바꾼 뒤에도 옛 실명을 가리기 위해.
+- (0007) DeletedNameKey(삭제한 근로자 이름 키의 HMAC 묘비·앞 두 글자 HMAC),
+  Task/Step.name_review_pending·Worker.note_review_pending
   (글에 삭제된 근로자 이름이 남아 사업주 확인이 필요한 행 — 이름 없는 플래그).
 """
 from __future__ import annotations
@@ -269,6 +271,10 @@ class DeletedNameKey(Base):
     employer_id: Mapped[str] = mapped_column(ForeignKey("employers.id"), index=True)
     key_len: Mapped[int] = mapped_column(Integer)
     key_hmac: Mapped[str] = mapped_column(String)  # hex 64자
+    # 키 앞 두 글자의 HMAC(hex). 게이트가 글의 모든 위치에서 두 글자 HMAC 하나만 계산해 이 값과 맞는 자리에서만 전체
+    # 길이를 대조하게 한다 — 길이 종류마다 모든 부분 문자열을 해시하면 긴 라틴 이름이 많은 사업장에서 수십 초가
+    # 걸렸다(라운드 4-1 성능 지적). 이 컬럼이 없던 예전 행(None)은 예전처럼 그 길이 전체를 훑는다.
+    key_prefix: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
 

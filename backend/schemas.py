@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from textnorm import clean_display_name, name_core
+from textnorm import clean_display_name, name_core, single_hangul_part
 
 MAX_RAW_INPUT = 2000
 # 표시 이름 최소 글자 수(정규화 뒤). privacy.MIN_NAME_LEN과 같아야 한다 — 한 글자 이름은 거의 모든 문장에 걸려
@@ -14,6 +14,8 @@ MAX_RAW_INPUT = 2000
 MIN_DISPLAY_NAME = 2
 DISPLAY_NAME_TOO_SHORT = ("이름은 두 글자 이상으로 입력해 주세요(괄호·숫자·한 글자 영문 꼬리표·문장부호는 세지 않아요). "
                           "한 글자 이름은 AI로 보낼 때 가릴 수 없어요.")
+DISPLAY_NAME_ONE_CHAR_PART = ("이름에 따로 부르는 한 글자 조각이 있어요(예: '민 팀장', '민AB', 'Lee 민'). 한 글자는 AI로 보낼 때 "
+                              "가릴 수 없어요. 성과 이름을 함께(예: 김민) 쓰고, 직함·부서·구별 표시는 메모에 적어 주세요.")
 
 
 def _normalized_display_name(v):
@@ -29,6 +31,10 @@ def _check_name_core(v: str) -> str:
     """
     if len(v) < MIN_DISPLAY_NAME or len(name_core(v)) < MIN_DISPLAY_NAME:
         raise ValueError(DISPLAY_NAME_TOO_SHORT)
+    # 핵심이 두 글자 이상이어도 "민 팀장"·"민AB"·"Lee 민"·"민 주방"은 사람들이 "민"으로 부른다. 그 한 글자는 가리기 키에도
+    # 묘비에도 넣을 수 없어 "민이 컵을"이 그대로 AI·Google TTS로 나갔다(라운드 4-1). 성 + 이름("김 민지")은 받는다.
+    if single_hangul_part(v):
+        raise ValueError(DISPLAY_NAME_ONE_CHAR_PART)
     return v
 
 

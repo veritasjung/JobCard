@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Download, KeyRound, Trash2, UserPlus, UserRound } from "lucide-react";
 import { api, AuthError, type ConsentSubject, type ConsentType, type Worker } from "../api";
-import { NAME_REVIEW_NOTICE, nameCoreLength } from "../names";
+import { NAME_REVIEW_NOTICE, ONE_CHAR_PART_MESSAGE, nameCoreLength, oneCharHangulPart } from "../names";
 import { ACCESS_CODE_UNKNOWN_HINT, accessCodeText } from "../workerCodes";
 
 // 직접 정하는 코드는 4~12자리 숫자만 받는다(서버와 같은 규칙). 비우면 서버가 6자리를 만든다.
@@ -93,6 +93,11 @@ export default function WorkersPage() {
     // 한 글자면 AI로 보낼 글에서 가릴 수 없어 받지 않는다("민(주방)"·"민 B"도 핵심은 "민" 한 글자다).
     if (nameCoreLength(name) < 2) {
       setAddError("이름은 두 글자 이상으로 입력해 주세요(괄호·숫자·한 글자 영문 꼬리표·문장부호는 세지 않아요). 한 글자 이름은 AI로 보낼 때 가릴 수 없어요.");
+      return;
+    }
+    // "민 팀장"·"민AB"·"Lee 민"도 사람들이 부르는 이름은 한 글자 "민"이다(서버도 같은 규칙으로 거절한다).
+    if (oneCharHangulPart(name)) {
+      setAddError(ONE_CHAR_PART_MESSAGE);
       return;
     }
     if (code.trim() && !CODE_RE.test(code.trim())) {
@@ -353,7 +358,7 @@ export default function WorkersPage() {
                     {w.name_ambiguous && (
                       // 일반 낱말과 같은 이름은 같은 글자의 낱말까지 가려지고, 예전 한 글자 이름은 다 가리지 못한다.
                       <p className="text-xs text-signal-red">
-                        {nameCoreLength(w.display_name) < 2
+                        {nameCoreLength(w.display_name) < 2 || oneCharHangulPart(w.display_name)
                           ? "한 글자 이름은 AI로 보낼 때 다 가리지 못해요. 두 글자 이상으로 바꿔 주세요."
                           : "이름이 일반 낱말과 같아 AI로 보낼 때 같은 글자의 낱말도 가려져요. 직무 문장에는 이름 대신 '근로자'라고 써 주세요."}
                       </p>

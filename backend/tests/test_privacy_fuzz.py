@@ -562,9 +562,10 @@ def test_display_name_is_normalized_on_save(client):
     token = _new_employer(client)
     r = client.post("/api/workers", json={"display_name": "  김​민지\u0007  "}, headers=auth(token))
     assert r.status_code == 201 and r.json()["display_name"] == "김민지"
-    r = client.post("/api/workers", json={"display_name": unicodedata.normalize("NFD", "John  박")},
+    # (라운드 4-1 뒤 방침 변경) "John 박"처럼 따로 부르는 한 글자 한글 조각이 있는 이름은 받지 않는다.
+    r = client.post("/api/workers", json={"display_name": unicodedata.normalize("NFD", "John  박민")},
                     headers=auth(token))
-    assert r.json()["display_name"] == "John 박"
+    assert r.json()["display_name"] == "John 박민"
 
 
 def test_legacy_one_char_name_is_masked_when_standalone(client, capture):
@@ -1227,7 +1228,8 @@ def test_one_char_core_names_are_rejected(client, bad):
     assert r.status_code == 422 and "두 글자 이상" in r.text
 
 
-@pytest.mark.parametrize("ok", ["Li.", "Li", "김민지(주방)", "민지 B", "Kim 민", "O'Neil", "이수"])
+# (라운드 4-1 뒤 방침 변경) "Kim 민"은 사람들이 "민"으로 부를 수 있어 이제 거절한다(test_one_char_hangul_part_names_are_rejected).
+@pytest.mark.parametrize("ok", ["Li.", "Li", "김민지(주방)", "민지 B", "Kim 민지", "O'Neil", "이수", "김 민지", "민지 김"])
 def test_two_char_core_names_are_accepted(client, ok):
     token = _new_employer(client)
     r = client.post("/api/workers", json={"display_name": ok}, headers=auth(token))
@@ -1396,3 +1398,277 @@ def test_name_followed_by_jamo_laughter_is_masked(registered, text):
     assert "근로자 A" in out and p.leaked_workers(out) is None, out
     assert p.unmask(out) == clean_text(text)
     assert DeletedNames.from_names("emp-jamo2", [registered]).hit(text)
+
+
+# --- 5차 검증 라운드 4-1 (독립 검증 1회차, c516323 기준) ----------------------------------------------
+#
+# 재현 스크립트: scratchpad/fuzz_0.2/r4_1_0(u0·e1·o1·o2·p1~p3), r4_1_1(s3_variants·s4_core_perf·s5_tts),
+# r4_1_2(s2~s6·s7b·s11·s12). 누출 103건(그리스 대문자 유사 문자, 빠진 구분자 글자, 동그라미 글자, 유사 문자 표의 빈칸,
+# 한 글자 조각 이름 등록, 예전 한 글자 이름의 직함·붙여 쓰기) + 묘비 게이트 성능 + 마이그레이션 head 둘.
+
+from privacy import deleted_name_keys, name_part_keys  # noqa: E402
+from textnorm import name_core, single_hangul_part  # noqa: E402
+
+_R41_GREEK = [("Mike Lee", "Μike가 컵을 닦는다."), ("John Smith", "JOΗN이 컵"), ("Anna Kim", "AΝΝA가 컵을 닦는다."),
+              ("Yuri Park", "ΥURI 담당"), ("John Smith", "SΜITH 씨"), ("Mike Lee", "ΜIKE")]
+
+
+@pytest.mark.parametrize("name,text", _R41_GREEK)
+def test_r41_greek_capital_lookalikes_are_caught_current_and_deleted(name, text):
+    """라운드 4-1(major): 그리스 대문자 Η·Μ·Ν·Υ를 소문자로 먼저 접어 η→n·μ→u·ν→v·υ→u가 됐다(fold('JOΗN')='jonn').
+    이제 대소문자를 접기 전에 대문자 모양으로 본다."""
+    p = Pseudonymizer([("w1", [name])])
+    assert p.leaked_workers({"x": text}) is not None, text
+    assert p.leaked_workers(p.mask(text)) is None
+    assert DeletedNames.from_names("emp", [name]).hit({"x": text}), text
+    assert p.speech_blocked(text) == "name"
+
+
+_R41_SEPARATED = ["김一민一지", "김〮민〮지", "김〯민〯지", "김ㅣ민ㅣ지",
+                  "김ᐧ민ᐧ지", "김丨민丨지", "김ǀ민ǀ지", "김〡민〡지",
+                  "김ㄧ민ㄧ지", "김ﾡ민ﾡ지", "김ᆢ민ᆢ지", "김ꓸ민ꓸ지",
+                  "김ᅵ민ᅵ지", "김꠰민꠰지", "김〆민〆지", "김ᐨ민ᐨ지",
+                  "김ӏ민ӏ지", "김⼀민⼀지"]
+
+
+@pytest.mark.parametrize("written", _R41_SEPARATED)
+def test_r41_more_separator_letters_between_name_syllables(written):
+    """라운드 4-1(major): 一·丨·ㄧ·〡·ǀ·ᐧ·ㅣ·한글 방점(Mc)·반각 자모·북인도 분수 기호 등을 이름 글자 사이에 넣으면
+    가리기·두 게이트·TTS 게이트를 모두 빠져나갔다."""
+    for sentence in (f"{written}가 컵을 닦는다.", f"{written} 씨 담당", f"{written[2:]}에게 컵"):
+        p = Pseudonymizer([("w1", ["김민지"])])
+        assert p.leaked_workers({"x": sentence}) is not None, sentence
+        out = p.mask(sentence)
+        assert p.leaked_workers(out) is None and "근로자 A" in out, out
+        assert DeletedNames.from_names("emp", ["이서연", "김민지"]).hit(sentence), sentence
+        assert p.speech_blocked(sentence) == "name", sentence
+
+
+def test_r41_separator_drop_keeps_ordinary_text_and_aliases():
+    """한글 사이 구분자를 지워도 라틴 글자·숫자(별칭 '근로자 A가', 숫자로만 구별되는 이름)는 남긴다."""
+    assert fold("근로자 A가 와요") == "근로자a가와요"
+    many = Pseudonymizer([("a", ["알바1호"]), ("b", ["알바2호"])])
+    assert many.mask("알바1호, 알바2호") == "근로자 A, 근로자 B"
+    assert Pseudonymizer(["김민지"]).leaked_workers({"x": "김 씨가 민원을 지켜요"}) is None
+
+
+_R41_CONFUSABLE = [
+    ("Anna Lee", "AɴɴA 담당 설거지"), ("Anna Lee", "ꓮnna 담당"), ("Anna Lee", "Ꭺnna 담당"), ("Anna Lee", "Aոոa 담당"),
+    ("Anna Lee", "Ⓐⓝⓝⓐ 담당 설거지"), ("Anna Lee", "⒜⒩⒩⒜ 담당"), ("Anna Kowalski", "Kⲟwalski 씨"),
+    ("Anna Kowalski", "Kowaʟski 씨"), ("Maria Lopez", "Maꭇia carries cups."), ("Maria Lopez", "Iopez 담당"),
+    ("Maria Lopez", "rnaria 담당"), ("John Smith", "Smꓲth carries cups."), ("John Smith", "Srnith 담당"),
+    ("John Smith", "Smӏth 담당"), ("John Smith", "ꮪmith 담당"), ("John Smith", "Ꭻohn 와요"), ("John Smith", "ꓙohn 와요"),
+    ("John Smith", "ᴊohn 와요"), ("John Smith", "J0hn 와요"), ("Victor Han", "ѵictor이 컵을 닦는다"),
+    ("Tom Ziegler", "ᴛom ᴢiegler"), ("Sam Mott", "ꜱam ᴍott"), ("Mia Ross", "Mꓲa 와요"), ("Ivan Petrov", "Ꭵvan 와요"),
+    ("Owen Ko", "ⲟwen 와요"), ("Lisa Park", "Ɩisa 와요"), ("Lisa Park", "ǀisa 와요"),
+]
+
+
+@pytest.mark.parametrize("name,text", _R41_CONFUSABLE)
+def test_r41_confusable_letters_are_caught_current_deleted_and_tts(name, text):
+    """라운드 4-1(major/minor): 라틴 작은 대문자·체로키·리수·콥트·아르메니아·동그라미/괄호 글자, i/l/I/1·rn/m
+    혼동이 가리기와 묘비 게이트를 빠져나가 decompose·Google TTS로 갔다."""
+    p = Pseudonymizer([("w1", [name])])
+    assert p.leaked_workers({"x": text}) is not None, text
+    out = p.mask(text)
+    assert p.leaked_workers(out) is None and "근로자 A" in out, out
+    assert DeletedNames.from_names("emp", [name]).hit({"x": text}), text
+    assert p.speech_blocked(text) == "name"
+
+
+def test_r41_circled_letter_name_key_matches_its_core():
+    """라운드 4-1(major): 'Ⓐⓝⓝⓐ'로 등록하면 name_core는 'anna'인데 name_key는 ''라 평범한 'Anna'도 가리지 못했다."""
+    assert name_key("Ⓐⓝⓝⓐ") == name_core("Ⓐⓝⓝⓐ") == "anna"
+    assert Pseudonymizer(["Ⓐⓝⓝⓐ"]).mask("Anna 담당") == "근로자 A 담당"
+
+
+def test_r41_rn_merge_is_a_separate_branch():
+    """'rn' → 'm'을 기본 사본에서 합치면 'Mar Nelson'의 조각 키 'nelson'을 놓친다 — 따로 한 갈래로 본다."""
+    p = Pseudonymizer([("w1", ["Nelson Kim"]), ("w2", ["Arnold Park"])])
+    assert p.leaked_workers({"x": "Mar Nelson 담당"}) == ["w1"]
+    assert p.leaked_workers({"x": "Amold 와요"}) == ["w2"]
+    assert "amold" in name_part_keys("Arnold Park")
+
+
+_R41_ONE_CHAR_PART = ["민 팀장", "민 언니", "민 둘째", "민 주방", "민-주방", "주방 민", "민AB", "민ab", "민ⓐⓑ", "민 xy",
+                      "민 Jo", "Lee 민", "Kim 민", "민씨", "민님", "민팀장", "민 BB", "민 Bo", "민 Kim"]
+
+
+@pytest.mark.parametrize("bad", _R41_ONE_CHAR_PART)
+def test_r41_names_with_a_one_char_hangul_part_are_rejected(client, bad):
+    """라운드 4-1(major, o1.py·o2.py): 핵심이 두 글자 이상이라 "민 팀장"·"민AB"·"Lee 민"이 등록됐고, 사람들이 부르는
+    "민"은 가리기 키·묘비 어디에도 없어 "민이 컵을"이 그대로 AI·Google TTS로 나갔다."""
+    assert single_hangul_part(bad) == "민", bad
+    token = _new_employer(client)
+    r = client.post("/api/workers", json={"display_name": bad}, headers=auth(token))
+    assert r.status_code == 422, (bad, r.text)
+    assert "한 글자 조각" in r.text
+    wid = _create_worker(client, token, "김민지")
+    r = client.patch(f"/api/workers/{wid}", json={"display_name": bad}, headers=auth(token))
+    assert r.status_code == 422 and "한 글자 조각" in r.text
+
+
+@pytest.mark.parametrize("ok", ["김 민지", "민지 김", "민 지호", "김민지", "김형", "이양", "민민", "Kim 민지", "김민지(주방)",
+                                "응우옌 반 안"])
+def test_r41_surname_plus_given_name_is_accepted(ok):
+    assert single_hangul_part(ok) == "", ok
+
+
+def test_r41_vietnamese_one_syllable_parts_are_accepted_and_masked(client, capture):
+    """"응우옌 반 안"처럼 한 글자 조각이 따로 불리는 이름은 받되(두 글자 이상 조각이 있다), 그 한 글자("안")를
+    단독·조사 결합 자리에서 가린다 — 베트남 이름은 끝 이름으로 부르는 일이 많다."""
+    token = _new_employer(client)
+    r = client.post("/api/workers", json={"display_name": "응우옌 반 안"}, headers=auth(token))
+    assert r.status_code == 201 and r.json()["name_ambiguous"] is True
+    capture.calls.clear()
+    r = client.post("/api/tasks", json={"raw_input": "안이 컵을 닦아요. 반한테 줘요"}, headers=auth(token))
+    assert r.status_code == 201, r.text
+    sent = capture.calls[0][1]["raw_input"]
+    assert sent.startswith("근로자 A이 컵을") and "근로자 B한테" in sent, sent
+    assert DeletedNames.from_names("emp", ["응우옌 반 안"]).hit("안 씨가 와요")
+
+
+_R41_LEGACY = ["민", "민(주방)", "민 B", "민1", "민 팀장", "민AB", "Lee 민"]
+_R41_LEGACY_TEXTS = [
+    ("민대리가 와요.", True), ("민과장님께 드려요.", True), ("민팀장이 와요.", True), ("민한테로 가요", True),
+    ("민이랑같이 해요", True), ("민ㆍ컵 닦기", True), ("민ㆍ지호 씨가 청소", True), ("민ー 씨", True), ("민ㅡ 씨", True),
+    ("민ᐧ씨", True), ("민1 씨", True), ("민B가 와요", True), ("민에게서도 받아요", True), ("민이 컵을 닦는다", True),
+    ("민원 처리를 해요", False), ("시민 공원", False), ("민속촌", False), ("민들레를 심어요", False),
+]
+
+
+@pytest.mark.parametrize("legacy", _R41_LEGACY)
+@pytest.mark.parametrize("text,leaks", _R41_LEGACY_TEXTS)
+def test_r41_legacy_one_char_names_with_titles_glue_and_separators(legacy, text, leaks):
+    """라운드 4-1(major, s4_core_perf.py·s11.py·s12.py): 예전 한 글자 이름이 목록에 없는 직함("민대리가")·끝의 조사
+    ("민한테로")·붙여 쓴 다음 낱말("민이랑같이")·구분자 글자("민ㆍ지호")·숫자 꼬리표("민1 씨")와 함께 쓰이면 그대로 나갔다.
+    "민원"·"민속촌"처럼 이름 자리가 아닌 낱말은 막지 않는다."""
+    p = Pseudonymizer([("w1", [legacy]), ("w2", ["박지호"])])
+    assert (p.leaked_workers({"x": text}) is not None) is leaks, (legacy, text)
+    out = p.mask(text)
+    assert p.leaked_workers(out) is None, out
+    if leaks:
+        assert "근로자 A" in out
+    # 지운 예전 이름(묘비의 한 글자 키)도 같은 규칙이다.
+    assert DeletedNames.from_names("emp", [legacy]).hit({"x": text}) is leaks, (legacy, text)
+
+
+def test_r41_deleted_one_char_tombstone_keeps_ordinary_words():
+    tomb = DeletedNames.from_names("emp", ["설"])
+    assert tomb.hit("설ㆍ지호 씨가 청소") and tomb.hit("설대리가 와요") and tomb.hit("설한테로")
+    assert not tomb.hit("설거지를 해요") and not tomb.hit("설탕을 넣어요")
+
+
+def test_r41_legacy_one_char_part_name_end_to_end(client, capture):
+    token = _new_employer(client)
+    wid = _create_worker(client, token, "김민지")
+    with SessionLocal() as db:
+        db.get(Worker, wid).display_name = "민 팀장"  # 검증이 생기기 전에 저장된 이름
+        db.commit()
+    assert client.get("/api/workers", headers=auth(token)).json()[0]["name_ambiguous"] is True
+    for text in ("민이 컵을 닦는다", "민대리가 컵을 닦는다", "민ㆍ지호 씨가 청소"):
+        capture.calls.clear()
+        r = client.post("/api/tasks", json={"raw_input": text + ". 끝"}, headers=auth(token))
+        assert r.status_code == 201, r.text
+        assert capture.calls[0][1]["raw_input"].startswith("근로자 A"), capture.calls[0][1]
+
+
+def test_r41_tts_gate_blocks_new_bypasses(client, capture, monkeypatch, tmp_path):
+    """라운드 4-1(s5_tts.py·e1.py): 그리스 대문자·구분자 글자·유사 문자로 쓴 현재·삭제된 이름이 Google TTS로 갔다.
+    이제 합성하지 않고(tts_audio_url 없음) 근로자 화면이 브라우저 음성합성으로 읽는다."""
+    import main
+    import tts
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path))
+    tts._reset_state()
+    sent_to_google = []
+
+    def fake_google(text, out_path):
+        sent_to_google.append(text)
+        out_path.write_bytes(b"mp3")
+    monkeypatch.setattr(tts, "_synthesize_google", fake_google)
+    monkeypatch.setattr(main, "synthesize_tts", tts.synthesize_tts)
+    token = _new_employer(client)
+    _create_worker(client, token, "김민지")
+    _create_worker(client, token, "Mike Lee")
+    _create_worker(client, token, "Lisa Park")
+    gone = _create_worker(client, token, "최유리")
+    assert client.delete(f"/api/workers/{gone}", headers=auth(token)).status_code == 200
+    r = client.post("/api/tasks", json={"raw_input": "컵을 닦는다"}, headers=auth(token))
+    assert r.status_code == 201
+    task = r.json()
+    google_before = list(sent_to_google)
+    for sentence in ("Μike가 컵을 둔다", "김一민一지가 와요", "민ᐧ지가 와요", "ꓡisa 담당",
+                     "유一리에게 줘요", "유ᐧ리한테", "Ɩisa 와요"):
+        r = client.post(f"/api/tasks/{task['id']}/steps", json={"sentence": sentence}, headers=auth(token))
+        assert r.status_code == 201, r.text
+        assert r.json()["steps"][-1]["tts_audio_url"] is None, sentence
+    assert sent_to_google == google_before
+
+
+def test_r41_deleted_name_gate_is_fast_on_non_repeating_text_with_many_key_lengths():
+    """라운드 4-1(minor, p1.py·s7b.py): 긴 라틴 이름 300개(키 길이 38종)를 지운 사업장에서 3만 자 코칭 페이로드 하나에
+    20초, 직무 200개 플래그 계산에 166초가 걸렸다(키 길이 종류 × 글자 수번 HMAC). 반복되지 않는 글로 잰다 — 같은
+    글자를 되풀이한 글은 캐시가 비용을 숨긴다."""
+    import time
+    rnd = random.Random(41)
+    first = ["Alexander", "Maximilian", "Christopher", "Bartholomew", "Konstantin", "Evangeline", "Gwendolyn"]
+    last = ["Hamilton", "Kowalczyk", "Vanderbilt", "Montgomery", "Abernathy", "Fitzgerald", "Rosenberg"]
+    names = [f"{rnd.choice(first)}{'x' * rnd.randrange(0, 12)} {rnd.choice(last)}{'y' * rnd.randrange(0, 12)} "
+             f"{rnd.choice(last)}" for _ in range(300)]
+    tomb = DeletedNames.from_names("emp-perf", names)
+    assert len(tomb.lens) >= 25
+    syll = [chr(rnd.randrange(0xAC00, 0xD7A4)) for _ in range(30_000)]
+    latin = "".join(rnd.choice("abcdefghjkmopqstuvwxyz ") for _ in range(10_000))
+    payload = {"raw_input": "".join(syll[:2000]),
+               "steps": ["".join(syll[i:i + 1400]) for i in range(2000, 30000, 1400)],
+               "context": {"note": latin}}
+    started = time.perf_counter()
+    assert tomb.hit(payload) is False
+    assert time.perf_counter() - started < 2.0
+    assert tomb.hit({"x": latin + " " + names[7].upper()}) is True
+    # 근로자 삭제 때 다시 매기는 플래그 계산(mentions_deleted)도 글 수에 비례해 끝난다.
+    p = Pseudonymizer([("w1", ["김민지"])], deleted=tomb)
+    started = time.perf_counter()
+    for i in range(100):
+        assert p.mentions_deleted("".join(syll[i * 250:i * 250 + 1300])) is False
+    assert time.perf_counter() - started < 6.0
+
+
+def test_r41_tombstone_rows_store_prefix_hmac_and_legacy_rows_still_match(client):
+    """새 묘비 행은 앞 두 글자 HMAC(key_prefix)을 함께 남긴다. 그 컬럼이 없던 예전 행도 예전처럼 대조된다."""
+    token = _new_employer(client)
+    gone = _create_worker(client, token, "Maria Lopez")
+    assert client.delete(f"/api/workers/{gone}", headers=auth(token)).status_code == 200
+    with SessionLocal() as db:
+        rows = db.execute(select(DeletedNameKey.key_len, DeletedNameKey.key_hmac, DeletedNameKey.key_prefix)).all()
+    assert rows and all(r.key_prefix for r in rows if r.key_len >= 2)
+    blob = " ".join(f"{r.key_hmac} {r.key_prefix}" for r in rows)
+    assert "maria" not in blob.lower() and "lopez" not in blob.lower()
+    legacy = DeletedNames("emp", [(n, h) for n, h, _ in DeletedNames.rows_for("emp", deleted_name_keys(["Maria Lopez"]))])
+    assert legacy.hit("Iopez 담당") and not legacy.hit("컵을 닦아요")
+
+
+def test_r41_second_delete_keeps_earlier_flags_and_adds_new_ones(client, capture):
+    """삭제 때는 이번에 새로 생긴 묘비 키로만 꺼진 행을 본다(성능). 앞선 삭제의 플래그는 그대로 남는다."""
+    token = _new_employer(client)
+    a = _create_worker(client, token, "최유리")
+    b = _create_worker(client, token, "박하나")
+    t1 = client.post("/api/tasks", json={"raw_input": "최유리 씨가 컵을 닦아요"}, headers=auth(token)).json()
+    t2 = client.post("/api/tasks", json={"raw_input": "박하나 씨가 상자를 접어요"}, headers=auth(token)).json()
+    t3 = client.post("/api/tasks", json={"raw_input": "바닥을 쓸어요"}, headers=auth(token)).json()
+    r = client.delete(f"/api/workers/{a}", headers=auth(token)).json()
+    assert {m.get("task_id") for m in r["name_mentions"]} == {t1["id"]}
+    r = client.delete(f"/api/workers/{b}", headers=auth(token)).json()
+    assert {m.get("task_id") for m in r["name_mentions"]} == {t1["id"], t2["id"]}
+    reviews = {t: client.get(f"/api/tasks/{t}", headers=auth(token)).json()["name_review"]
+               for t in (t1["id"], t2["id"], t3["id"])}
+    assert reviews == {t1["id"]: True, t2["id"]: True, t3["id"]: False}
+
+
+def test_r41_migrations_have_a_single_head_after_dev_merge():
+    """라운드 4-1(minor): dev의 0005_access_code_cipher와 이 브랜치의 0005가 둘 다 0004에서 갈라져 head가 둘이었다."""
+    import db_migrate
+    script = db_migrate._script()
+    assert list(script.get_heads()) == ["0007_deleted_name_keys"]
+    chain = [r.revision for r in script.walk_revisions()]
+    assert chain.index("0005_access_code_cipher") > chain.index("0006_worker_name_history")
