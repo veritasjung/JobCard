@@ -122,7 +122,7 @@ _CONFUSABLE_GROUPS = {
     "h": "һҺнНΗʜᎻꓧⲎⲏհ",
     "j": "јЈϳͿȷᴊᎫꓙ",
     "k": "кКκΚᴋᏦꓗⲔⲕĸ",
-    "l": "ӏӀІіΙιıɩɪʟǀƖᎥꓲꓡᏞⲒⲓᛁاון١۱",
+    "l": "ӏӀІіΙιıɩɪʟǀƖᎥꓲꓡᏞⲒⲓᛁاון١۱Ⳑⳑ",  # Ⳑ·ⳑ: COPTIC L-SHAPED HA(UTS #39 → L, 라운드 5-1)
     "m": "мМΜᴍᎷꓟⲘⲙϺ",
     "n": "пηΝɴꓠⲚⲛոռᥒ",
     "o": "оОοΟσօՕⲞⲟᴏꓳסهဝөӨ",
@@ -131,7 +131,7 @@ _CONFUSABLE_GROUPS = {
     "r": "гᴦʀᎡᏒꓣⲅꭇ",
     "s": "ѕЅꜱᏚᏕꓢƽՏ",
     "t": "тТτΤᴛᎢꓔⲦⲧ",
-    "u": "υμսՍᴜꓴʋ",
+    "u": "υμսՍᴜꓴʋц",  # ц(키릴 tse): confusables.txt에는 없지만 꼬리만 다른 u 모양이라 "Łцkasz"로 쓰였다(라운드 5-1)
     "v": "νѵѴᴠᏙꓦʌ",
     "w": "ѡωԝԜᴡᎳᏔꓪաɯ",
     "x": "хХχΧҳⲬⲭꓫ",
@@ -220,6 +220,10 @@ def _fold_char(ch: str) -> str:
         return ch
     if ch.isspace() or is_invisible(ch) or ord(ch) in _SEPARATOR_LETTERS:
         return ""
+    if ch in _CONFUSABLES:
+        # 유사 문자 표를 NFKC '전에' 먼저 본다. 왜: 그리스 반달 시그마 ϲ(U+03F2)·Ϲ(U+03F9)는 NFKC가 ς·Σ로 바꾸고,
+        # casefold가 σ로 접은 뒤 표에서 o가 되어 "Petroviϲ"가 "petrovlo"로 접혔다(라운드 5-1 — 화면에서는 c로 읽힌다).
+        return _confusable(ch)
     out = []
     for c in unicodedata.normalize("NFKC", ch):
         if 0xAC00 <= ord(c) <= 0xD7A3:
@@ -342,20 +346,41 @@ def _compose_jamo(chars: list[str], starts: list[int], ends: list[int],
 _I_LIKE = frozenset("lI1|ǀıӏ丨¦│｜")
 
 
-# 게이트 갈래에서만 's'로 읽는 숫자·기호("5mith"·"$mith" → smith — 라운드 4-3 a4_variants). 가리기에는 쓰지 않는다:
-# "5개"·"$5" 같은 글이 이름 조각과 맞아 가려지면 오탐이 늘기 때문이다. 걸리면 가리지 않고 막는다.
-_S_LIKE = frozenset("5$＄５")
+# 게이트 갈래에서만 라틴 글자로 읽는 숫자·기호(leetspeak). 가리기에는 쓰지 않는다: "5개"·"$5"·"3번" 같은 글이 이름
+# 조각과 맞아 가려지면 오탐이 늘기 때문이다. 걸리면 가리지 않고 막는다.
+# - 5·$ → s("5mith"·"$mith" — 라운드 4-3 a4_variants)
+# - 4·@ → a, 3 → e, 7 → t, ! → i("4nna"·"Ahm3d"·"Smi7h"·"M!nji" — 라운드 5-1). i는 skeleton 규칙으로 l이 된다.
+# - | ¦ │ ｜ → l("Mü|ler" — 라운드 5-1). 기본 사본은 기호로 지워 "muler"가 되어 "müller"와 맞지 않았다.
+_LEET = {"5": "s", "$": "s", "＄": "s", "５": "s", "4": "a", "４": "a", "@": "a", "＠": "a", "3": "e", "３": "e",
+         "7": "t", "７": "t", "!": "l", "！": "l", "|": "l", "¦": "l", "│": "l", "｜": "l"}
+_S_LIKE = frozenset(_LEET)  # 옛 이름 호환
 
 
-def _fold_raw(clean: str, jamo_i: bool = False,
-              s_like: bool = False) -> tuple[list[str], list[int], list[int], bool]:
+@lru_cache(maxsize=8192)
+def is_mark_letter(ch: str) -> bool:
+    """위·아래 첨자 글자, 수정 기호 글자(Lm), 서수 표시(ª º)인지 — 이름 글자 사이에 끼워 넣는 구분자로 쓰인다.
+
+    NFKC는 이 글자들을 보통 글자로 바꾼다("Jʰohn" → jhohn, "A¹nna" → a1nna → alnna, "Aºnna" → aonna). 그래서 라틴
+    이름 글자 사이에 끼면 가리기·게이트를 모두 빠져나갔다(라운드 5-1 — 한글 음절 사이는 _between_drop이 이미 지웠다).
+    """
+    if ch in "ªº":
+        return True
+    if unicodedata.category(ch) == "Lm":
+        return True
+    return unicodedata.decomposition(ch).startswith(("<super>", "<sub>"))
+
+
+def _fold_raw(clean: str, jamo_i: bool = False, s_like: bool = False,
+              drop_marks: bool = False) -> tuple[list[str], list[int], list[int], bool]:
     chars: list[str] = []
     starts: list[int] = []
     ends: list[int] = []
     has_jamo = False
     for i, ch in enumerate(clean):
-        if s_like and ch in _S_LIKE:
-            chars.append("s")
+        if drop_marks and is_mark_letter(ch):
+            continue  # 게이트 갈래: 첨자·수정 기호 글자를 구분자로 보고 지운다("Jʰohn" → john)
+        if s_like and ch in _LEET:
+            chars.append(_LEET[ch])
             starts.append(i)
             ends.append(i + 1)
             continue
@@ -526,7 +551,8 @@ def fold_variants(clean: str, gate: bool = False) -> list[tuple[str, list[int], 
     만들면 어느 쪽을 골라도 다른 쪽에서 이름을 놓친다. 'rn'도 m으로 읽힐 수도 그대로일 수도 있다. 가리기·최종 게이트·
     묘비 대조는 모든 갈래를 본다.
     gate=True(최종 게이트·묘비·TTS 게이트)면 음절 사이 ASCII 글자·숫자를 지운 갈래와 초성 뒤 세로줄 글자를 ㅣ로 읽은
-    갈래, 5·$를 s로 읽은 갈래도 더한다("민0지", "민ㅈl" — 라운드 4-2, "5mith" — 라운드 4-3). 가리기에는 쓰지
+    갈래, 5·$·4·@·3·7·!·|를 글자로 읽은 갈래(leetspeak — "5mith" 라운드 4-3, "4nna"·"Mü|ler" 라운드 5-1), 첨자·
+    수정 기호 글자를 지운 갈래("Jʰohn"·"A¹nna" — 라운드 5-1)도 더한다. 가리기에는 쓰지
     않는다 — "알바2호"가 다른 근로자 "알바1호"의 조각 키와 맞아 엉뚱한 사람 별칭으로 바뀔 수 있어서다. 그래서 이
     꼴은 가리지 않고 게이트가 막는다.
     """
@@ -536,8 +562,10 @@ def fold_variants(clean: str, gate: bool = False) -> list[tuple[str, list[int], 
         alt = _fold_raw(clean, jamo_i=True)
         if alt[0] != raws[0][0]:
             raws.append(alt)
-        if any(ch in _S_LIKE for ch in clean):
-            raws.append(_fold_raw(clean, s_like=True))  # "5mith"·"$mith" → smith
+        if any(ch in _LEET for ch in clean):
+            raws.append(_fold_raw(clean, s_like=True))  # "5mith"·"4nna"·"Mü|ler" → smith·anna·muller
+        if any(is_mark_letter(ch) for ch in clean if not _is_syllable(ch)):
+            raws.append(_fold_raw(clean, drop_marks=True))  # "Jʰohn"·"A¹nna"·"Aºnna" → john·anna
     branches = []
     for chars, starts, ends, has_jamo in raws:
         if has_jamo:
@@ -590,6 +618,15 @@ def is_word_char(ch: str) -> bool:
     아니라고 보고 실명을 그대로 보냈다(라운드 4-1: "민ㆍ지호 씨가 청소").
     """
     if ord(ch) in _SEPARATOR_LIKE or not _fold_char(ch):
+        return False
+    cp = ord(ch)
+    if 0x3040 <= cp <= 0x30FF or 0x31F0 <= cp <= 0x31FF or 0xFF66 <= cp <= 0xFF9F             or unicodedata.decomposition(ch).startswith("<small>"):
+        # 가나·작은 글자 꼴(작은 가타카나 ㇰ U+31F0 등)은 한국어 글에서 한 글자 한글 이름 옆에 끼우는 구분자로 쓰인다
+        # ("ㇰ뷁ㇰ이" — 라운드 5-1 f5_onechar). 이 판정은 한 글자 이름 자리에만 쓰므로 낱말 경계로 본다(fail-closed).
+        return False
+    if is_mark_letter(ch) and not _is_syllable(ch):
+        # 위 첨자 숫자·수정 기호 글자(¹ ʰ º)는 NFKC 뒤 숫자·글자가 되지만 원문에서는 구분자다. 글자로 보면 "¹민¹이"의
+        # 한 글자 이름 '민'이 단독 낱말이 아니라고 보아 그대로 나갔다(라운드 5-1). 원문 글자로 경계를 본다.
         return False
     return any(c.isalnum() and ord(c) not in _SEPARATOR_LIKE for c in unicodedata.normalize("NFKC", ch))
 
@@ -753,29 +790,73 @@ def _named_part(t: str, n_parts: int) -> bool:
     return t[-1] not in _TITLE_ENDINGS  # "민 파트장"·"민 바리스타"는 아니다
 
 
+# 로마자로 쓴 한국 성. "Lee 민"처럼 로마자 성 + 한 글자 한글 이름은 이 사람을 "민"으로 부르므로 '한글 성 + 라틴 이름'
+# 예외에서 뺀다. 출처: 국립국어원 로마자 표기와 여권에서 흔히 쓰는 성 표기.
+ROMAN_SURNAMES = frozenset({
+    "kim", "gim", "lee", "yi", "rhee", "ri", "rii", "park", "pak", "bak", "bark", "choi", "choe", "chey", "jung", "jeong",
+    "chung", "cheong", "kang", "gang", "cho", "jo", "joe", "yoon", "yun", "youn", "jang", "chang", "lim", "im", "rim",
+    "han", "oh", "o", "seo", "suh", "so", "shin", "sin", "kwon", "gwon", "hwang", "ahn", "an", "song", "ryu", "yoo", "yu",
+    "you", "jeon", "jun", "chun", "hong", "ko", "go", "koh", "moon", "mun", "yang", "son", "sohn", "bae", "pae", "baek",
+    "paik", "back", "heo", "hur", "huh", "nam", "shim", "sim", "noh", "no", "roh", "ha", "kwak", "gwak", "sung", "seong",
+    "cha", "joo", "ju", "woo", "wu", "koo", "gu", "ku", "min", "jin", "chin", "na", "ra", "ji", "chae", "won", "cheon",
+    "bang", "kong", "gong", "hyun", "hyeon",
+})
+
+
+_ROMAN_SURNAME_KEYS: frozenset[str] = frozenset()  # fold(성) — fold가 정의된 뒤 채운다(skeleton: kim → klm)
+
+
+def _latin_given_like(t: str) -> bool:
+    """'한글 한 글자 성 + 라틴 이름'의 이름 자리로 볼 덩어리("김 Anna"의 Anna).
+
+    라틴 글자 세 글자 이상이고, 로마자 성이 아니며, 세 글자 이하 대문자 덩어리(구별 꼬리표 "AB"·"ABC")가 아니다.
+    두 글자 라틴 덩어리("민 Jo"·"민 xy"·"민AB")는 꼬리표인지 이름인지 알 수 없어 예전처럼 거절한다.
+    """
+    if not t or _all_hangul(t) or not t.isalpha() or not all(unicodedata.name(c, "").startswith("LATIN") for c in t):
+        return False
+    if t.isupper() and len(t) <= 3:
+        return False
+    f = fold(t)
+    return len(f) >= 3 and f not in _ROMAN_SURNAME_KEYS
+
+
 def _surname_exception(parts: list[str]) -> bool:
     singles = [i for i, t in enumerate(parts) if _all_hangul(t) and len(t) == 1]
     if len(singles) != 1 or len(parts) != 2:
         return False
     i = singles[0]
-    return parts[i] in SURNAMES_1 and _given_like(parts[1 - i])
+    # "김 Anna"·"박Anna"·"Anna 박"도 성 + 이름이다(라운드 5-1 — "Lee 수진"은 받으면서 이 꼴은 한 글자 조각이라며 거절했다).
+    # 성 글자는 키로 두지 않고 라틴 이름이 가림 키가 된다. "Lee 민"(로마자 성 + 한 글자 이름)은 여전히 거절한다.
+    return parts[i] in SURNAMES_1 and (_given_like(parts[1 - i]) or _latin_given_like(parts[1 - i]))
 
 
 # 외자 이름(성 + 한 글자 이름, "김솔") 규칙에서 이름 글자로 두지 않는 글자: 호격·말끝 글자 자체("진아"의 '아'는
-# "아, 컵"·"아가"처럼 거의 모든 글에 걸린다). _HIGH_COLLISION_1과 함께 뺀다.
+# "아, 컵"·"아이가"처럼 거의 모든 글에 걸린다).
 _GIVEN_1_SKIP = frozenset("아야요")
 
 
-def _soft_singles(name: str, given_1: bool = True) -> list[str]:
-    """한 덩어리 두 글자 이름에서 사람들이 따로 부르는 한 글자.
+def _soft_singles(name: str) -> list[str]:
+    """한 덩어리 두 글자 이름이 군·양·형·샘으로 끝나면 앞 글자("민군" → "민")."""
+    tokens = [t for t in name_tokens(name or "") if t]
+    if len(tokens) != 1:
+        return []
+    t = tokens[0]
+    if _all_hangul(t) and len(t) == 2 and t[1] in _SOFT_HONORIFIC_1 and t[0] not in _HIGH_COLLISION_1:
+        return [fold(t[0])]
+    return []
 
-    - 군·양·형·샘으로 끝나면 앞 글자("민군" → "민").
-    - 첫 글자가 한 글자 성이면 둘째 글자(외자 이름 "김솔" → "솔"). 왜: 사람들은 외자 이름을 이름 글자로만 부른다
-      ("솔아, 컵을 닦아"·"솔이가 옮긴다"·"뷁한테 준다"). 이 글자가 가림 키에도 묘비에도 없어 등록·삭제·기존 DB 모든
-      경우에 AI·Google TTS로 그대로 나갔다(5차 검증 라운드 4-3 f10_oeja). 띄어 쓴 "김 솔"은 등록을 거절하면서 "성과
-      이름을 함께(예: 김민)" 쓰라고 안내했으니, 안내대로 붙여 쓴 꼴부터 막혀야 한다. 둘째 글자가 흔한 낱말·조사·호격
-      글자면(이·수·나·아·야 …) 거의 모든 문장에 걸리므로 넣지 않는다. 이 키는 privacy가 한 글자 이름 자리(단독·조사·
-      호격 — one_char_name_spot)에서만 가린다.
+
+def oeja_given_parts(name: str) -> list[str]:
+    """붙여 쓴 외자 이름(첫 글자가 한 글자 성인 한 덩어리 두 글자 이름)의 이름 글자("김솔" → ["솔"]). 없으면 빈 목록.
+
+    왜: 사람들은 외자 이름을 이름 글자로만 부른다("솔아, 컵을 닦아"·"솔이가 옮긴다"·"한 씨가"). 라운드 4-3에서 이
+    글자를 한 글자 이름 키(단독·조사 결합 자리 — 넓은 규칙)로 두었더니 두 가지가 함께 틀렸다(5차 검증 라운드 5-1).
+    - 흔한 낱말 글자(한·수·우·도·오·가·세·두 …)는 키에서 아예 빼서 "한아,"·"한이가"·"한 씨"가 그대로 나갔다.
+    - 성 없이 이름만 등록한 흔한 두 글자 이름(하늘 → '늘', 주원 → '원', 은비 → '비')도 키가 되어 "늘 손을 씻어요"·
+      "원을 그리며"·"솔로 바닥을"이 가려지고, 지운 뒤에는 묘비 때문에 영구히 AI가 꺼졌다(needs_review 오탐).
+    그래서 이 글자는 따로 모으고, privacy가 '사람을 부르는 좁은 자리'(호격 "X아,", 지소사 "X이가"·"X이면", 호칭
+    "X 씨"·"X님", 사람 조사 "X한테", 지정사 "X인데" — privacy.oeja_name_spot)에서만 가린다. 단독 낱말·한 글자
+    조사가 붙은 꼴("늘 ", "원을", "솔로")은 보지 않는다. 글자를 가리지 않으므로 흔한 낱말 글자도 넣는다.
     """
     tokens = [t for t in name_tokens(name or "") if t]
     if len(tokens) != 1:
@@ -783,15 +864,12 @@ def _soft_singles(name: str, given_1: bool = True) -> list[str]:
     t = tokens[0]
     if not (_all_hangul(t) and len(t) == 2):
         return []
-    out: list[str] = []
-    if t[1] in _SOFT_HONORIFIC_1 and t[0] not in _HIGH_COLLISION_1:
-        out.append(fold(t[0]))
-    if given_1 and t[0] in SURNAMES_1 and t[1] not in _HIGH_COLLISION_1 and t[1] not in _GIVEN_1_SKIP             and t[1] not in _SOFT_HONORIFIC_1:
-        out.append(fold(t[1]))
-    return out
+    if t[0] in SURNAMES_1 and t[1] not in _GIVEN_1_SKIP and t[1] not in _SOFT_HONORIFIC_1:
+        return [fold(t[1])]
+    return []
 
 
-def single_hangul_parts(name: str, given_1: bool = True) -> list[str]:
+def single_hangul_parts(name: str) -> list[str]:
     """이름에서 사람들이 따로 부를 수 있는 '한 글자 한글 조각'들(비교 사본 꼴). 없으면 빈 목록.
 
     왜: 핵심 길이 검사(name_core)는 가장 긴 덩어리만 봐서 "민 팀장"·"민AB"·"Lee 민"·"민 주방"이 통과했고, 사람들이
@@ -803,9 +881,8 @@ def single_hangul_parts(name: str, given_1: bool = True) -> list[str]:
     - 한글 덩어리 끝의 호칭·직함(DESCRIPTOR_WORDS, 씨·님·쌤)은 떼고 본다("민팀장"·"민쌤" → "민").
     - 띄어 쓴 낱자모는 먼저 음절로 묶는다("ㅁ ㅣ ㄴ 팀장" → "민").
     - 한 덩어리 두 글자 이름이 군·양·형·샘으로 끝나면 앞 글자도 넣는다("민군" → "민").
-    - 한 덩어리 두 글자 이름의 첫 글자가 한 글자 성이면 둘째 글자도 넣는다(외자 이름 "김솔" → "솔", 라운드 4-3).
-      given_1=False면 이 규칙을 뺀다 — 사업주 화면 경고(privacy.is_ambiguous_name)는 "서연"·"민지"처럼 첫 글자가 성과
-      같은 흔한 두 글자 이름까지 경고하지 않도록 이 규칙을 쓰지 않는다.
+    - 외자 이름의 이름 글자("김솔" → "솔")는 여기 넣지 않는다 — 좁은 자리 규칙을 쓰는 oeja_given_parts가 따로 낸다
+      (라운드 5-1).
     privacy가 이 글자들을 한 글자 이름 키(단독·조사 결합 자리)로 가리고 묘비에도 남긴다("응우옌 반 안"의 "안").
     """
     parts = _called_parts(name)
@@ -816,7 +893,7 @@ def single_hangul_parts(name: str, given_1: bool = True) -> list[str]:
                 f = fold(t)
                 if f not in out:
                     out.append(f)
-    for f in _soft_singles(name, given_1):
+    for f in _soft_singles(name):
         if f not in out:
             out.append(f)
     return out
@@ -839,3 +916,7 @@ def single_hangul_part(name: str) -> str:
     if any(_named_part(t, len(parts)) for t in parts):
         return ""
     return fold(singles[0])
+
+
+# 로마자 성의 비교 사본 꼴(fold는 i를 l로 접는다 — "Kim" → klm). 모듈 끝에서 한 번 만든다.
+_ROMAN_SURNAME_KEYS = frozenset(fold(n) for n in ROMAN_SURNAMES)

@@ -30,3 +30,14 @@ describe("oneCharHangulPart (라운드 4-2)", () => {
     expect(oneCharHangulPart(name)).toBe("");
   });
 });
+
+// 5차 검증 라운드 5-1: 한글 성 + 라틴 이름("김 Anna")은 받고, 로마자 성·두 글자 꼬리표와 한 글자 한글은 거절한다.
+describe("oneCharHangulPart (라운드 5-1)", () => {
+  it.each(["김 Anna", "박Anna", "Anna 박", "이 Sofia"])("%s은(는) 받아 준다", (name) => {
+    expect(oneCharHangulPart(name)).toBe("");
+  });
+
+  it.each(["Lee 민", "Kim 민", "민 Jo", "민AB", "민 Kim", "민 ABC"])("%s의 한 글자 조각을 찾는다", (name) => {
+    expect(oneCharHangulPart(name)).toBe("민");
+  });
+});

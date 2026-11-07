@@ -2080,9 +2080,10 @@ OEJA = [("김솔", "솔"), ("박뷁", "뷁"), ("이별", "별"), ("최휑", "휑
 
 def test_r43_oeja_given_char_is_a_single_key():
     from privacy import is_ambiguous_name
-    from textnorm import single_hangul_parts
+    from textnorm import oeja_given_parts, single_hangul_parts
     for name, given in OEJA:
-        assert given in single_hangul_parts(name), name
+        # 라운드 5-1: 외자 이름 글자는 넓은 한 글자 키(single_hangul_parts)가 아니라 좁은 자리 키(oeja_given_parts)다.
+        assert given in oeja_given_parts(name) and given not in single_hangul_parts(name), name
         tomb = DeletedNames.from_names("emp-r43", [name])
         assert tomb.hit(f"{given}이가 상자를 옮긴다.") and tomb.hit(f"{given}아, 컵을 닦아."), name
     # 흔한 낱말·조사·호격 글자는 키로 두지 않는다(거의 모든 문장에 걸린다).
@@ -2323,3 +2324,301 @@ def test_r43_key_gen_migration_backfills_single_generation(tmp_path):
         got = dict(conn.execute(text("SELECT key_hmac, key_gen FROM deleted_name_keys")).all())
     assert got == {"k1": "k1", "h1": "k1", "k2": None, "k3": None, "h2": None}
     assert db_migrate.is_at_head(engine)
+
+
+# --- 5차 검증 라운드 5-1 (독립 검증 4회차, 0ab782e 기준) ----------------------------------------------
+#
+# 재현 스크립트: scratchpad/fuzz_0.2/r5_1_0(o1_oeja·o2_fp·o3_flag), r5_1_1(f1_current·f2_deleted·f3_register·
+# f5_onechar·f6_endings), r5_1_2(p_delperf·p_lock·p_forms). major 3건(충돌 글자 외자 이름 누출, 외자 키 오탐·영구
+# 차단, 지정사 말끝 누출), minor(첨자·수정 기호 구분자, 유사 문자 ϲ·Ⳑ·|, leetspeak, '김 Anna' 거절, 삭제 중 쓰기 잠금,
+# 한자 이름의 성 뺀 이름).
+
+def _r51_legacy_worker(client, token, name: str) -> str:
+    """기존 DB에 이미 있는 이름(지금 규칙이면 거절되거나 다르게 저장될 이름)을 흉내낸다."""
+    wid = _create_worker(client, token, "뿕쀪")
+    with SessionLocal() as db:
+        db.get(Worker, wid).display_name = name
+        db.commit()
+    return wid
+
+
+def _r51_name_leaked(g: str, blob: str) -> bool:
+    """외자 이름 글자 g가 사람을 부르는 꼴(호격·지소사·호칭·사람 조사)로 blob에 남았는지."""
+    return re.search(rf"(?<![가-힣A-Za-z]){g}(?:아|야|이[가-힣]| ?씨| ?님|한테|에게)", blob) is not None
+
+
+def _r51_oeja_given(name: str) -> str:
+    from textnorm import oeja_given_parts
+    return oeja_given_parts(name)[0]
+
+
+R51_COLLISION_OEJA = [("김한", "한"), ("이수", "수"), ("박우", "우"), ("정도", "도")]
+
+
+def _r51_forms(g: str) -> list[str]:
+    voc = "야" if (ord(g) - 0xAC00) % 28 == 0 else "아"
+    return [f"{g}{voc}, 컵을 닦아.", f"{g}이가 상자를 옮긴다.", f"{g} 씨가 옮긴다.", f"{g}님 확인해요.",
+            f"{g}한테 준다.", f"{g}이랑 같이 해요.", f"{g}{voc}! 이리 와."]
+
+
+@pytest.mark.parametrize("mode", ["current", "deleted", "legacy"])
+@pytest.mark.parametrize("name,g", R51_COLLISION_OEJA)
+def test_r51_collision_oeja_names_are_masked_in_person_spots(client, capture, monkeypatch, tmp_path, mode, name, g):
+    """라운드 5-1(major, o1_oeja): 이름 글자가 흔한 낱말 글자인 외자 이름(김한·이수·박우·정도)은 키를 아예 만들지 않아
+    "한아, 컵을 닦아"·"한이가"·"한 씨가"·"한님"이 등록·삭제·기존 DB 모두 decompose·map_symbols·search_aac·Google TTS로
+    그대로 나갔다. 좁은 자리(호격·지소사·호칭·사람 조사)에서는 가리거나 막는다."""
+    google = _google_spy(monkeypatch, tmp_path)
+    token = _new_employer(client)
+    wid = _r51_legacy_worker(client, token, name) if mode == "legacy" else _create_worker(client, token, name)
+    _create_worker(client, token, "박서준")
+    base = client.post("/api/tasks", json={"raw_input": "컵을 닦는다. 상자를 접는다."}, headers=auth(token)).json()
+    if mode == "deleted":
+        assert client.delete(f"/api/workers/{wid}", headers=auth(token)).status_code == 200
+    capture.calls.clear()
+    google.clear()
+    for raw in _r51_forms(g):
+        client.post("/api/tasks", json={"raw_input": raw}, headers=auth(token))
+        client.post(f"/api/tasks/{base['id']}/steps", json={"sentence": raw}, headers=auth(token))
+        client.post("/api/aac/search", json={"query": raw}, headers=auth(token))
+    client.post(f"/api/tasks/{base['id']}/publish", headers=auth(token))
+    blob = capture.dump()
+    assert not _r51_name_leaked(g, blob), blob
+    assert not any(_r51_name_leaked(g, s) for s in google), google
+
+
+R51_FP = [("하늘", "장갑은 늘 끼어요. 늘 손을 씻어요."), ("주원", "원을 그리며 닦아요. 원 모양으로 접어요."),
+          ("박선", "선을 따라 접어요. 선에 맞춰 붙여요."), ("은비", "비 오는 날은 우산을 접어요."),
+          ("김솔", "솔로 바닥을 닦아요. 솔은 걸어 두세요."), ("이별", "별 모양 스티커를 붙여요."),
+          ("박해", "먼저 해야 해요. 해가 지면 문을 닫아요.")]
+
+
+@pytest.mark.parametrize("name,text", R51_FP)
+def test_r51_oeja_key_does_not_mask_common_words(client, capture, name, text):
+    """라운드 5-1(major, o2_fp·o3_flag): 외자 이름 규칙이 성 없이 등록한 흔한 두 글자 이름(하늘 → '늘', 주원 → '원')에도
+    키를 만들어, 등록 중에는 "근로자 A을 따라 접어요"처럼 뜻을 잃은 채 AI로 갔고(48문장 중 46), 삭제 뒤에는 묘비 때문에
+    "늘 손을 씻어요"가 영구히 422가 되고 기존 직무에 needs_review가 잘못 켜졌다. 단독 낱말·한 글자 조사 꼴은 보지 않는다."""
+    token = _new_employer(client)
+    wid = _create_worker(client, token, name)
+    p = Pseudonymizer([("w", [name])])
+    assert p.mask(text) == text, p.mask(text)
+    task = client.post("/api/tasks", json={"raw_input": text}, headers=auth(token))
+    assert task.status_code == 201, task.text
+    assert "근로자" not in capture.dump(), capture.dump()
+    r = client.delete(f"/api/workers/{wid}", headers=auth(token)).json()
+    assert r["name_mentions"] == [], r
+    assert client.get(f"/api/tasks/{task.json()['id']}", headers=auth(token)).json()["name_review"] is False
+    capture.calls.clear()
+    assert client.post("/api/tasks", json={"raw_input": text}, headers=auth(token)).status_code == 201
+    client.post(f"/api/tasks/{task.json()['id']}/steps", json={"sentence": text}, headers=auth(token))
+    assert len(capture.calls) >= 2, capture.calls  # decompose + add_step의 AI 호출이 꺼지지 않았다
+    # 사람을 부르는 꼴은 삭제 뒤에도 계속 막힌다.
+    g = _r51_oeja_given(name)
+    assert client.post("/api/tasks", json={"raw_input": f"{g}이가 상자를 옮긴다."}, headers=auth(token)).status_code == 422
+    assert client.post("/api/tasks", json={"raw_input": f"{g} 씨, 컵을 닦아요."}, headers=auth(token)).status_code == 422
+
+
+def test_r51_oeja_tombstone_rows_carry_their_kind():
+    """외자 이름 글자 묘비는 종류 태그를 넣은 HMAC(길이 1)으로 남아, 넓은 한 글자 규칙과 섞이지 않는다."""
+    from auth import deleted_name_hasher
+    from privacy import is_oeja_key, plain_key
+    keys = deleted_name_keys(["하늘"])
+    oeja = [k for k in keys if is_oeja_key(k)]
+    assert [plain_key(k) for k in oeja] == ["늘"] and "늘" not in keys
+    rows = DeletedNames.rows_for("emp-r51", keys)
+    digest = deleted_name_hasher("emp-r51")
+    assert (1, digest(oeja[0]).hex(), None) in rows
+    assert all(h != digest("늘").hex() for _, h, _ in rows)
+    tomb = DeletedNames("emp-r51", rows)
+    assert not tomb.hit("늘 손을 씻어요.") and not tomb.hit("늘을 봐요")
+    assert tomb.hit("늘아, 컵을 닦아.") and tomb.hit("늘이가 와요") and tomb.hit("늘 씨가 와요")
+
+
+R51_ENDINGS = ["이죠", "이니", "인데", "이라서", "이면", "이라고", "이란", "이래요", "이라면", "인지", "입니다", "이에요",
+               "예요", "이었다", "이야", "이랑", "이지만", "이거든", "이네요", "이구나", "이잖아", "일까", "일 때", "인가",
+               "인가요", "이래", "이라니", "이라도", "이던", "인", "일", "임", "이므로", "이니까", "이어서", "이었는데",
+               "이에게", "의", "이시고", "님께서", "씨께", "이란테", "이네", "이지", "이고", "이며", "이와"]
+# 외자 이름 글자(좁은 자리 규칙)는 명사 뒤에 흔한 '의'와 이 이름에 붙을 수 없는 '예요'는 이름 자리로 보지 않는다.
+R51_OEJA_UNMASKED_ENDINGS = {"의", "예요"}
+
+
+@pytest.mark.parametrize("ending", R51_ENDINGS)
+def test_r51_copula_endings_after_one_char_names(ending):
+    """라운드 5-1(major, f6_endings·f5_onechar): 외자 이름 글자('김솔'의 '솔', '박뷁'의 '뷁')와 기존 DB의 한 글자 이름
+    ('민', '솔(주방)', '뷁 B') 뒤에 지정사·연결 어미(이면·인데·이라서·일까·입니다 …)가 붙으면 47가지 중 28가지가 AI·Google
+    TTS로 나갔다(등록·삭제 모두). 지정사 '이'와 받침 줄임(인·일·임·입)은 뒤에 무엇이 오든 이름 자리로 본다."""
+    cases = [("김솔", "솔", True), ("박뷁", "뷁", True), ("민", "민", False), ("솔(주방)", "솔", False),
+             ("뷁 B", "뷁", False)]
+    for name, ch, oeja in cases:
+        text = f"{ch}{ending} 컵을 줘요."
+        expect = not (oeja and ending in R51_OEJA_UNMASKED_ENDINGS)
+        p = Pseudonymizer([("w", [name])])
+        masked = p.mask(text)
+        assert (not masked.startswith(ch)) == expect, (name, text, masked)
+        assert bool(p.matcher.leaks(text)) == expect, (name, text)
+        assert DeletedNames.from_names("emp-r51e", [name]).hit(text) == expect, (name, text)
+
+
+def test_r51_copula_endings_end_to_end(client, capture, monkeypatch, tmp_path):
+    """f6_endings 경로 그대로: aac/search와 단계 추가(map_symbols·Google TTS) — 등록·삭제 모두."""
+    google = _google_spy(monkeypatch, tmp_path)
+    for delete in (False, True):
+        token = _new_employer(client)
+        wid = _create_worker(client, token, "김솔")
+        if delete:
+            client.delete(f"/api/workers/{wid}", headers=auth(token))
+        tid = client.post("/api/tasks", json={"raw_input": "컵을 닦아요."}, headers=auth(token)).json()["id"]
+        capture.calls.clear()
+        google.clear()
+        for e in R51_ENDINGS:
+            if e in R51_OEJA_UNMASKED_ENDINGS:
+                continue
+            txt = f"솔{e} 컵을 줘요."
+            client.post("/api/aac/search", json={"query": txt}, headers=auth(token))
+            client.post(f"/api/tasks/{tid}/steps", json={"sentence": txt, "action_type": "move"}, headers=auth(token))
+        blob = capture.dump()
+        assert not re.search(r"(?<![가-힣])솔(?:이|인|일|임|입|님|씨)", blob), blob
+        assert not any("솔" in s for s in google), google
+
+
+R51_MARKS = [("John Smith", "Sʰmith이에게 컵을 줘요."), ("John", "Jᴬohn씨"), ("Minji Park", "Mⱽinji하고"),
+             ("Zoe Lee", "Z¹oe 확인"), ("Anna Kim", "Aºnna 와요"), ("John", "Jʰohn에게")]
+
+
+@pytest.mark.parametrize("name,text", R51_MARKS)
+def test_r51_modifier_and_superscript_separators_between_latin_letters(name, text):
+    """라운드 5-1(minor, f1·f2): 라틴 이름 글자 사이의 수정 기호 글자(ʰ ᴬ ⱽ)·위 첨자 숫자(¹)·서수(º)가 NFKC로 글자가
+    되어 현재 이름 게이트·묘비 게이트를 모두 빠져나갔다. 게이트 갈래에서 구분자로 보고 지운다."""
+    p = Pseudonymizer([("w", [name])])
+    assert p.matcher.leaks(text), text
+    assert DeletedNames.from_names("emp-r51m", [name]).hit(text), text
+    assert p.speech_blocked(text) == "name"
+
+
+def test_r51_superscript_next_to_one_char_name_is_a_boundary():
+    """f5_onechar: 한 글자 이름 옆의 ¹·ʰ가 낱말 글자로 세어 '"¹민¹이 컵을 줘요.'의 '민'이 나갔다."""
+    for legacy, ch, text in [("민", "민", '"¹민¹이 컵을 줘요.'), ("뷁 B", "뷁", "ʰ뷁ʰ 와요"), ("민", "민", "¹민 씨가 와요")]:
+        p = Pseudonymizer([("w", [legacy])])
+        assert ch not in p.mask(text), p.mask(text)
+        assert DeletedNames.from_names("emp-r51s", [legacy]).hit(text), text
+
+
+def test_r51_confusables_lunate_sigma_coptic_l_and_bar():
+    """라운드 5-1(minor): ϲ(U+03F2)가 NFKC → ς → σ → o로 접혀 "Petroviϲ"가 petrovlo가 됐고, 콥트 Ⳑ는 표에 없었고,
+    라틴 글자 사이의 '|'는 기호로 지워져 "Mü|ler"가 muler가 됐다."""
+    assert fold("Petroviϲ") == fold("Petrovic") and fold("PETROVIϹ") == fold("Petrovic")
+    assert fold("Ⳑukasz") == fold("Lukasz") and fold("ⳑukasz") == fold("Lukasz")
+    for name, text in [("Ivan Petrovic", "Petroviϲ가 컵을 줘요."), ("Lukasz Nowak", "Ⳑukasz에겐"),
+                       ("Anna Müller", "Mü|ler을 불러요")]:
+        p = Pseudonymizer([("w", [name])])
+        assert p.matcher.leaks(text), text
+        assert DeletedNames.from_names("emp-r51c", [name]).hit(text), text
+
+
+def test_r51_leetspeak_in_gate_only():
+    """라운드 5-1(minor): 5·$ 말고 4·@ → a, 3 → e, 7 → t, ! → i도 게이트 갈래에서 읽는다. 가리기는 그대로 둔다."""
+    for name, text in [("Anna Kim", "4nna가 와요"), ("Ahmed Ali", "Mr. 4hmed처럼 컵을 줘요."), ("Ahmed Ali", "Ahm3d"),
+                       ("John Smith", "Smi7h 씨"), ("Minji Park", "M!nji한테"), ("Anna Kim", "@nna 담당")]:
+        p = Pseudonymizer([("w", [name])])
+        assert p.matcher.leaks(text), text
+        assert DeletedNames.from_names("emp-r51l", [name]).hit(text), text
+    p = Pseudonymizer([("w", ["Anna Kim"])])
+    assert p.mask("컵 3개, 상자 4개를 7시까지 옮겨요!") == "컵 3개, 상자 4개를 7시까지 옮겨요!"
+    assert not p.matcher.leaks("컵 3개, 상자 4개를 7시까지 옮겨요!")
+
+
+@pytest.mark.parametrize("name", ["김 Anna", "박Anna", "Anna 박", "이 Sofia"])
+def test_r51_korean_surname_with_latin_given_name_is_accepted(client, capture, name):
+    """라운드 5-1(minor, f3_register): '김 Anna'·'박Anna'·'Anna 박'이 '한 글자 조각' 오류로 거절됐다('Lee 수진'은 받으면서).
+    한글 성 + 라틴 이름은 받고, 라틴 이름이 가림 키가 된다."""
+    token = _new_employer(client)
+    _create_worker(client, token, name)
+    latin = re.search(r"[A-Za-z]+", name).group(0)
+    client.post("/api/aac/search", json={"query": f"{latin}가 컵을 줘요."}, headers=auth(token))
+    assert latin not in capture.dump(), capture.dump()
+
+
+@pytest.mark.parametrize("bad", ["Lee 민", "Kim 민", "민 Jo", "민AB", "민 Kim", "민 ABC"])
+def test_r51_roman_surname_or_tag_with_one_char_hangul_still_rejected(client, bad):
+    token = _new_employer(client)
+    r = client.post("/api/workers", json={"display_name": bad}, headers=auth(token))
+    assert r.status_code == 422, (bad, r.text)
+
+
+def test_r51_cjk_given_name_key():
+    """라운드 5-1(minor, p_forms): 한자 이름 '李明浩'의 성 뺀 이름 '明浩'가 가림 키·묘비에 없었다."""
+    p = Pseudonymizer([("w", ["李明浩"])])
+    assert "明浩" not in p.mask("明浩가 컵을 닦아요.")
+    assert DeletedNames.from_names("emp-r51k", ["李明浩"]).hit("明浩에게 줘요")
+    assert given_name_keys("李明浩") == ["明浩"]
+
+
+def test_r51_oeja_ambiguous_warning_for_common_forms():
+    """흔한 말 꼴("해야"·"나이")과 겹치는 외자 이름은 화면에 경고한다(그 꼴은 가리지 않는다)."""
+    from privacy import is_ambiguous_name
+    assert is_ambiguous_name("박해") and is_ambiguous_name("김나") and is_ambiguous_name("최오")
+    assert not is_ambiguous_name("김솔") and not is_ambiguous_name("김한") and not is_ambiguous_name("서연")
+
+
+def test_r51_deleted_oeja_next_to_current_name_is_blocked():
+    """'솔이민지가'(지운 김솔, 남은 김민지): 가린 뒤 별칭 자리에서 글이 끊겨 '솔이'가 낱말 끝처럼 보여도 막는다."""
+    p = Pseudonymizer([("w", ["김민지"])], deleted=DeletedNames.from_names("emp-r51n", ["김솔"]))
+    assert p.mentions_deleted("솔이민지가 컵을 닦아요.")
+    assert not p.mentions_deleted("민지가 컵을 닦아요.")
+
+
+def _r51_bulk_tasks(employer_id: str, n_tasks: int, n_steps: int, text_len: int) -> None:
+    rnd = random.Random(7)
+    words = ["컵을", "닦아요", "상자를", "접어요", "바닥을", "쓸어요", "물건을", "정리해요", "손을", "씻어요"]
+    with SessionLocal() as db:
+        for t in range(n_tasks):
+            body = " ".join(rnd.choice(words) for _ in range(text_len // 4))[:text_len]
+            task = Task(employer_id=employer_id, title=f"직무 {t}", raw_input=body)
+            db.add(task)
+            db.flush()
+            for k in range(n_steps):
+                db.add(Step(task_id=task.id, order_index=k, sentence=body[k * 50:k * 50 + 120] or "컵을 닦아요.",
+                            symbol_query="컵,상자"))
+        db.commit()
+
+
+def test_r51_delete_worker_is_fast_and_does_not_hold_the_write_lock(client, monkeypatch):
+    """라운드 5-1(minor, p_delperf·p_lock): 근로자를 지울 때 플래그 계산(모든 직무·단계를 현재 명단으로 가린 뒤 묘비 대조)을
+    쓰기 잠금을 쥔 채(근로자 행을 지운 뒤) 해서, 직무 300개 사업장에서 삭제 한 번이 8~10초 걸렸고 그동안 다른 사업장의
+    쓰기가 'database is locked'로 실패했다. 이제 쓰기 전에 읽기만으로 계산하고, 글자가 없는 글은 미리 거른다."""
+    import time
+    import main
+    token = _new_employer(client)
+    givens = ["민지", "서연", "도윤", "하준", "지호", "수아", "예린", "유진", "태오", "나래"]
+    workers = [_create_worker(client, token, f"{s}{g}") for s, g in zip("김이박최정강조윤장임" * 3, givens * 3)]
+    with SessionLocal() as db:
+        employer_id = db.get(Worker, workers[0]).employer_id
+    _r51_bulk_tasks(employer_id, n_tasks=150, n_steps=12, text_len=2000)
+    seen: list[bool] = []
+    real = main._flag_deleted_names
+
+    def spy(db, *a, **kw):
+        # 계산하는 동안 이 연결에 쓰기 트랜잭션이 열려 있지 않아야 한다(다른 연결의 쓰기를 막지 않는다).
+        seen.append(db.connection().connection.driver_connection.in_transaction)
+        return real(db, *a, **kw)
+    monkeypatch.setattr(main, "_flag_deleted_names", spy)
+    started = time.perf_counter()
+    r = client.delete(f"/api/workers/{workers[3]}", headers=auth(token))
+    elapsed = time.perf_counter() - started
+    assert r.status_code == 200, r.text
+    assert seen == [False], seen
+    assert elapsed < 4.0, elapsed
+
+
+def test_r51_delete_flags_still_found_after_prefilter(client, capture):
+    """미리 거르기가 실제로 이름이 남은 글을 놓치지 않는다(조각·외자 이름 글자). 남은 사람 이름만 든 글은 켜지 않는다."""
+    token = _new_employer(client)
+    a = _create_worker(client, token, "최유진")
+    _create_worker(client, token, "박진아")
+    b = _create_worker(client, token, "김솔")
+    t1 = client.post("/api/tasks", json={"raw_input": "유진이가 컵을 닦아요."}, headers=auth(token)).json()
+    t2 = client.post("/api/tasks", json={"raw_input": "솔아, 상자를 접어요."}, headers=auth(token)).json()
+    t3 = client.post("/api/tasks", json={"raw_input": "진아가 바닥을 쓸어요."}, headers=auth(token)).json()
+    r1 = client.delete(f"/api/workers/{a}", headers=auth(token)).json()
+    r2 = client.delete(f"/api/workers/{b}", headers=auth(token)).json()
+    flagged = {m.get("task_id") for m in r1["name_mentions"] + r2["name_mentions"]}
+    assert t1["id"] in flagged and t2["id"] in flagged and t3["id"] not in flagged, (r1, r2)

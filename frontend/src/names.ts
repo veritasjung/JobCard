@@ -96,12 +96,34 @@ function calledParts(name: string): string[] {
 
 const isSingle = (t: string) => ALL_HANGUL.test(t) && t.length === 1;
 
+// 로마자로 쓴 한국 성(서버 textnorm.ROMAN_SURNAMES). "Lee 민"처럼 로마자 성 + 한 글자 한글 이름은 "민"으로 부르므로
+// '한글 성 + 라틴 이름' 예외에서 뺀다.
+const ROMAN_SURNAMES = new Set([
+  "kim", "gim", "lee", "yi", "rhee", "ri", "rii", "park", "pak", "bak", "bark", "choi", "choe", "chey", "jung", "jeong",
+  "chung", "cheong", "kang", "gang", "cho", "jo", "joe", "yoon", "yun", "youn", "jang", "chang", "lim", "im", "rim",
+  "han", "oh", "o", "seo", "suh", "so", "shin", "sin", "kwon", "gwon", "hwang", "ahn", "an", "song", "ryu", "yoo", "yu",
+  "you", "jeon", "jun", "chun", "hong", "ko", "go", "koh", "moon", "mun", "yang", "son", "sohn", "bae", "pae", "baek",
+  "paik", "back", "heo", "hur", "huh", "nam", "shim", "sim", "noh", "no", "roh", "ha", "kwak", "gwak", "sung", "seong",
+  "cha", "joo", "ju", "woo", "wu", "koo", "gu", "ku", "min", "jin", "chin", "na", "ra", "ji", "chae", "won", "cheon",
+  "bang", "kong", "gong", "hyun", "hyeon",
+]);
+const LATIN_WORD = /^\p{Script=Latin}+$/u;
+
+// '한글 한 글자 성 + 라틴 이름'의 이름 자리("김 Anna"의 Anna). 서버 textnorm._latin_given_like와 같다:
+// 세 글자 이상, 로마자 성이 아님, 세 글자 이하 대문자 꼬리표("AB")가 아님(5차 검증 라운드 5-1 — "김 Anna"가 거절됐다).
+function latinGivenLike(t: string): boolean {
+  if (!LATIN_WORD.test(t)) return false;
+  if (t === t.toUpperCase() && t.length <= 3) return false;
+  const f = t.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+  return f.length >= 3 && !ROMAN_SURNAMES.has(f);
+}
+
 function surnameException(parts: string[]): boolean {
   const singles = parts.filter(isSingle);
   if (singles.length !== 1 || parts.length !== 2) return false;
   const other = parts.find((t) => !isSingle(t)) ?? "";
-  return SURNAMES_1.has(singles[0]) && ALL_HANGUL.test(other) && other.length === 2
-    && !DESCRIPTOR_SET.has(other) && !NOT_GIVEN.has(other);
+  const hangulGiven = ALL_HANGUL.test(other) && other.length === 2 && !DESCRIPTOR_SET.has(other) && !NOT_GIVEN.has(other);
+  return SURNAMES_1.has(singles[0]) && (hangulGiven || latinGivenLike(other));
 }
 
 function namedPart(t: string, nParts: number): boolean {

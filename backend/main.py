@@ -61,7 +61,9 @@ from models import (Assignment, Employer, MediaFile, PerformanceLog, Step, Task,
 from privacy import (
     DeletedNames,
     Pseudonymizer,
+    deleted_name_keys,
     employer_people,
+    keys_may_occur,
     employer_pseudonymizer,
     name_key,
     record_deleted_names,
@@ -798,11 +800,18 @@ def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db
     - 이름이 남은 단계의 음성(mp3)에도 이름이 들어 있으므로 TTS 소유 레코드를 떼고, 다른 레코드가 같은 파일을
       가리키지 않으면 파일도 바로 지운다. 발행할 때 다시 만들려 해도 TTS 게이트가 막아 브라우저 음성으로 읽는다.
     WAL 체크포인트가 다른 연결의 읽기 때문에 끝나지 않으면 wal_checkpointed=false로 알린다(purge가 다시 한다).
+
+    순서: 플래그 계산(가장 오래 걸린다)은 아무것도 쓰기 전에 읽기만으로 한다. 예전에는 근로자 행을 지우고(flush) 나서
+    계산해, 그동안 SQLite 쓰기 잠금을 쥔 채 몇 초를 보내 다른 사업장의 쓰기가 busy_timeout을 넘겨 실패했다(5차 검증
+    라운드 5-1 p_lock). 계산 결과(ORM 속성 변경)는 no_autoflush로 붙들어 두었다가 아래 쓰기와 함께 짧게 반영한다.
     """
     worker = _owned_worker(worker_id, user["sub"], db)
     names = [worker.display_name, *db.scalars(select(WorkerNameHistory.name).where(
         WorkerNameHistory.worker_id == worker_id)).all()]
-    new_keys = record_deleted_names(db, user["sub"], names)
+    with db.no_autoflush:
+        name_mentions, stale_tts = _flag_deleted_names(db, user["sub"], deleted_name_keys(names),
+                                                       exclude_worker_id=worker_id)
+    record_deleted_names(db, user["sub"], names)
     assignment_ids = [a.id for a in db.scalars(
         select(Assignment).where(Assignment.worker_id == worker_id)
     ).all()]
@@ -813,7 +822,6 @@ def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db
     db.execute(delete(WorkerNameHistory).where(WorkerNameHistory.worker_id == worker_id))
     db.delete(worker)
     db.flush()
-    name_mentions, stale_tts = _flag_deleted_names(db, user["sub"], new_keys)
     record_access(db, request, user, "worker.delete", worker_id, commit=False)
     db.commit()
     media.release(db, stale_tts, unlink_tts=True)
@@ -822,7 +830,27 @@ def delete_worker(worker_id: str, request: Request, db: Session = Depends(get_db
             "names_scrubbed": False}
 
 
-def _flag_deleted_names(db: Session, employer_id: str, new_keys: set[str]) -> tuple[list[dict], list[str]]:
+class _PrefilteredMasker:
+    """mentions_deleted 앞에 '이번 묘비 키의 글자가 다 들어 있나'(privacy.keys_may_occur)를 먼저 보는 얇은 감싸개.
+
+    근로자 삭제 때 사업장의 모든 직무·단계를 다시 보는데, 대부분의 글에는 지운 이름의 글자조차 없다. 그 글은 현재
+    명단으로 가리기·묘비 대조를 하지 않고 넘긴다(라운드 5-1 — 삭제 한 번이 8~10초 걸렸다).
+    """
+
+    def __init__(self, masker: Pseudonymizer, keys: set[str]):
+        self._masker = masker
+        self._keys = keys
+
+    @property
+    def deleted_stale(self) -> bool:
+        return self._masker.deleted_stale
+
+    def mentions_deleted(self, obj) -> bool:
+        return keys_may_occur(obj, self._keys) and self._masker.mentions_deleted(obj)
+
+
+def _flag_deleted_names(db: Session, employer_id: str, new_keys: set[str],
+                        exclude_worker_id: str | None = None) -> tuple[list[dict], list[str]]:
     """사업장의 직무·단계·근로자 메모에서 방금 지운 근로자 이름이 남은 행에 플래그를 켠다. 커밋은 호출한 쪽이 한다.
 
     성능: 예전에는 묘비 전체로 모든 행을 다시 계산해, 묘비가 많은 사업장에서 삭제 한 번이 수 분 걸렸다(라운드 4-1:
@@ -834,8 +862,11 @@ def _flag_deleted_names(db: Session, employer_id: str, new_keys: set[str]) -> tu
     돌려주는 것: (확인이 필요한 직무·메모 목록, 이름이 든 단계라 떼어 낸 TTS media id들 — 커밋 뒤 media.release)
     직무 항목은 {task_id, title, needs_review: true}, 메모 항목은 {worker_id, field: "note", needs_review: true}다.
     """
-    masker = Pseudonymizer(employer_people(db, employer_id),
-                           deleted=DeletedNames(employer_id, DeletedNames.rows_for(employer_id, new_keys)))
+    # exclude_worker_id: 지금 지우는 근로자(아직 행이 남아 있다 — 쓰기 전에 계산하므로). 남은 명단에서 뺀다.
+    people = [p for p in employer_people(db, employer_id) if p[0] != exclude_worker_id]
+    masker = _PrefilteredMasker(
+        Pseudonymizer(people, deleted=DeletedNames(employer_id, DeletedNames.rows_for(employer_id, new_keys))),
+        new_keys)
     mentions: list[dict] = []
     stale_tts: list[str] = []
     tasks = db.scalars(select(Task).where(Task.employer_id == employer_id).order_by(Task.created_at)).all()
@@ -848,6 +879,8 @@ def _flag_deleted_names(db: Session, employer_id: str, new_keys: set[str]) -> tu
     others = db.scalars(select(Worker).where(Worker.employer_id == employer_id)
                         .order_by(Worker.created_at, Worker.id)).all()
     for other in others:
+        if other.id == exclude_worker_id:
+            continue
         if not other.note_review_pending:
             other.note_review_pending = masker.mentions_deleted(other.note or "")
         if other.note_review_pending:

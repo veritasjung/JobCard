@@ -39,6 +39,7 @@ from textnorm import (
     is_word_char,
     name_core,
     name_tokens,
+    oeja_given_parts,
     rn_variant,
     single_hangul_parts,
 )
@@ -81,6 +82,7 @@ _COMPOUND_SURNAMES = frozenset({
     "남궁", "황보", "제갈", "사공", "선우", "서문", "독고", "동방", "을지", "어금", "망절", "강전", "소봉", "장곡",
 })
 _HANGUL_ONLY_RE = re.compile(r"^[가-힣]+$")
+_CJK_ONLY_RE = re.compile(r"^[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+$")
 # 일반 낱말·수사와 글자가 같은 이름. 가리기는 다른 이름과 똑같이 부분 문자열로 한다. 이 목록은 (1) 사업주 화면
 # 경고(WorkerOut.name_ambiguous)와 (2) 근로자 삭제 때 자동으로 지우지 않고 사업주 확인으로 돌리는 낱말에 쓴다
 # (자동으로 지우면 "하나씩"이 "근로자씩"으로 영구히 바뀌었다 — 검증 지적).
@@ -172,6 +174,9 @@ def given_name_keys(key: str) -> list[str]:
     이름이 한 글자라 아무것도 더 가리지 않았고 "보영씨가"가 그대로 나갔다(검증 지적). 그래서 두 가지로 모두 나눠
     본다 — 더 많이 가리는 쪽(fail-closed)이다.
     """
+    if len(key) >= 3 and _CJK_ONLY_RE.match(key):
+        # 한자로 쓴 3글자 이상 이름("李明浩")도 성을 뺀 이름("明浩")으로 부른다(라운드 5-1 — 한글 이름의 '민지'와 같다).
+        return [key[1:]] if key[1:] not in _GENERIC_NAMES else []
     if len(key) < 3 or not _HANGUL_ONLY_RE.match(key):
         return []
     out: list[str] = []
@@ -272,8 +277,12 @@ def is_ambiguous_name(name: str) -> bool:
     key = fold(name or "")
     if key in COMMON_WORD_NAMES or 0 < len(key) < MIN_NAME_LEN:
         return True
-    if 0 < len(name_core(name or "")) < MIN_NAME_LEN or single_hangul_parts(name or "", given_1=False):
+    if 0 < len(name_core(name or "")) < MIN_NAME_LEN or single_hangul_parts(name or ""):
         return True  # 예전에 등록된 한 글자 핵심 이름("민(주방)", "민 팀장") — 단독·조사 결합 자리만 가릴 수 있다
+    if any(g in _OEJA_WARN_CHARS for g in oeja_given_parts(name or "")):
+        # 외자 이름의 이름 글자가 흔한 말 꼴("나야"·"해야"·"가야"·"오이"·"나이")과 겹치면 그 꼴은 가리지 않는다
+        # (oeja_name_spot). 성까지 붙여 부르도록 화면에서 알린다(라운드 5-1).
+        return True
     if any(k in COMMON_WORD_NAMES for k in name_part_keys(name or "")):
         return True
     clean = clean_display_name(name)
@@ -337,6 +346,11 @@ def one_char_name_spot(clean: str, i: int) -> bool:
         if _word_ends(clean, k):
             return True
         j = k
+    # 지정사 '이다'와 그 받침 줄임(인·일·임·입)이 바로 붙은 자리는 뒤에 무엇이 오든 이름 자리다("민이면"·"민인데"·
+    # "민이라서"·"민일까"·"민입니다"). 예전에는 한 글자 조사 '이' 뒤에 낱말이 끝나야만 이름으로 봐서 47가지 말끝 중
+    # 28가지가 AI·Google TTS로 나갔다(5차 검증 라운드 5-1 f6_endings). 말끝을 목록으로 맞히지 않고 막는다(fail-closed).
+    if clean[j] in _COPULA_HEADS:
+        return True
     for _ in range(3):
         if any(clean.startswith(t, j) for t in _ONE_CHAR_LONG_TAILS):
             return True
@@ -346,6 +360,97 @@ def one_char_name_spot(clean: str, i: int) -> bool:
         if _word_ends(clean, j):
             return True
     return False
+
+
+# 지정사 '이다'의 첫 글자와 받침 줄임꼴(인데·일까·임·입니다).
+_COPULA_HEADS = frozenset("이인일임입")
+
+# --- 외자 이름 글자(textnorm.oeja_given_parts)의 '사람을 부르는 좁은 자리' ---------------------------------------
+# 왜: 외자 이름 글자는 흔한 낱말 글자인 경우가 많다(하늘 → '늘', 주원 → '원', 김한 → '한', 이수 → '수'). 한 글자 이름
+# 규칙(단독 낱말·한 글자 조사)으로 보면 "늘 손을 씻어요"·"원을 그리며"·"솔로 바닥을"이 가려지고 지운 뒤에는 영구히
+# 막혔다. 그래서 사람을 부를 때만 쓰는 꼴에서만 이름으로 본다(5차 검증 라운드 5-1).
+# 사람을 부르는 호칭(앞에 공백 하나는 허용: "한 씨").
+_OEJA_HONORIFICS = ("선생님", "씨", "님", "쌤")
+# 호칭 '씨' 꼴이지만 다른 낱말("한 씨앗", "수 씨름")
+_OEJA_NOT_HONORIFIC = ("씨앗", "씨름", "씨눈", "씨감자")
+# 사람(유정물)에게만 붙는 조사와 이름 뒤에 붙여 부르는 직함·관계 낱말("솔대리님", "한팀장", "솔언니").
+_OEJA_PERSON_TAILS = ("한테서", "에게서", "한테", "에게", "께서", "더러", "한텐", "에겐",
+                      "선생", "선배", "후배", "언니", "오빠", "누나", "형님", "누님", "대리", "과장", "팀장", "부장",
+                      "사장", "실장", "주임", "차장", "반장", "조장", "점장", "매니저", "매니져", "셰프", "쉐프")
+# 지정사 받침 줄임 말끝(뒤에 무엇이 오든 이름 자리).
+_OEJA_COPULA_TAILS = ("입니다", "입니까", "인데", "인지", "인가", "인걸", "인거", "인 거", "일까", "일 때", "일때",
+                      "일 거", "일거")
+# 'X아/X야' 호격이지만 흔한 말("가야 해요", "나야", "해야지", "우아,").
+_OEJA_COMMON_VOCATIVE = frozenset({
+    "가야", "나야", "이야", "내야", "해야", "와야", "사야", "자야", "타야", "차야", "파야", "서야", "세야", "제야", "줘야",
+    "봐야", "둬야", "써야", "돼야", "되야", "하야", "오야", "다야", "거야", "뭐야", "어야", "여야", "그야", "너야", "저야",
+    "게야", "개야", "보야", "주야", "지야", "기야", "시야", "우아", "아아", "자아", "와아", "하아", "오아", "좋아", "싫아",
+})
+# 지소사 'X이 + 글자'이지만 흔한 낱말("오이를", "나이가", "아이는", "사이에", "가이드", "보이는").
+_OEJA_COMMON_I = frozenset({
+    "오이", "나이", "아이", "사이", "차이", "가이", "하이", "보이", "소이", "마이", "파이", "타이", "바이", "와이", "자이",
+    "모이", "고이", "노이", "데이", "레이", "세이", "케이", "제이", "베이", "메이", "웨이", "헤이", "이이", "누이", "꼬이",
+    "괴이", "매이", "배이",
+})
+# 'X인/X일/X임' + 낱말 끝이지만 흔한 낱말("원인", "세일", "내일", "제일", "와인", "타일").
+_OEJA_COMMON_COPULA = frozenset({
+    "원인", "한인", "수일", "세일", "연인", "강인", "선인", "별일", "해일", "미인", "현인", "오일", "나인", "도인", "가인",
+    "수인", "우인", "이인", "이일", "제일", "내일", "매일", "휴일", "평일", "주일", "당일", "전일", "금일", "익일", "시인",
+    "타인", "본인", "개인", "노인", "부인", "여인", "군인", "성인", "일일", "만일", "동일", "단일", "유일", "통일", "생일",
+    "기일", "신임", "책임", "주임", "후임", "전임", "담임", "선임", "소임", "해임", "재임", "후일", "사인", "와인", "라인",
+    "파인", "마인", "나일", "타일", "세인", "기인", "고인", "모일", "하인", "보인", "조인", "요일", "월일", "대인", "소인",
+    "거인", "애인", "지인", "친일", "반일", "항일", "택일", "국인", "외인", "진인", "범인", "확인", "승인", "부임", "사임",
+    "연임", "중임", "초임", "상임", "적임", "퇴임", "구인", "오인",
+})
+# 화면 경고: 이름 글자가 위 흔한 말 꼴(호격·지소사)의 첫 글자면, 그 꼴로 부른 이름은 가리지 않으므로 성까지 붙여
+# 부르도록 알린다(is_ambiguous_name).
+_OEJA_WARN_CHARS = frozenset(w[0] for w in _OEJA_COMMON_VOCATIVE | _OEJA_COMMON_I)
+
+
+def _is_syllable_char(ch: str) -> bool:
+    return "가" <= ch <= "힣"
+
+
+def oeja_name_spot(clean: str, i: int) -> bool:
+    """clean[i](외자 이름 글자)가 사람을 부르는 좁은 자리인지. 가리기·현재 이름 게이트·묘비 게이트가 같이 쓴다.
+
+    앞이 낱말 글자가 아니고, 뒤가 다음 중 하나면 이름 자리다.
+    - 호격 'X아/X야' 뒤 낱말 끝("솔아, 컵을", "한아!") — 흔한 말("가야 해요", "우아,")은 뺀다.
+    - 지소사 'X이' 뒤에 한글이 붙은 꼴("한이가", "솔이면", "솔이라서", "솔이랑", "수이한테") — "오이를"·"나이가"는 뺀다.
+    - 호칭("한 씨", "솔씨", "솔님", "뷁 선생님"), 사람 조사("솔한테", "뷁에게", "솔께서").
+    - 지정사 받침 줄임("솔인데", "솔일까", "솔입니다"), 'X인/X일/X임' 뒤 낱말 끝("솔인 사람") — "원인"·"세일"은 뺀다.
+    단독 낱말("늘 손을", "솔!")과 명사 뒤에 흔한 한 글자 조사(을·이·에·로·은·는·도·의)가 붙은 꼴은 이름으로 보지 않는다.
+    """
+    if i > 0 and is_word_char(clean[i - 1]):
+        return False
+    x = clean[i]
+    # 이름 글자와 말끝 사이·말끝 글자 사이에 낀 구분자(ㆍ ー · - ʰ ¹ 이모지 …)는 건너뛰고 본다("솔ㆍ이가", "솔-아,",
+    # "솔이ㆍ면"). 띄어쓰기와 문장부호는 그대로 둔다 — "솔, 이가"는 이름 자리로 보지 않는다(라운드 5-1 f5_onechar).
+    tail = "".join(ch for ch in clean[i + 1:i + 24] if not _oeja_skippable(ch))
+    if not tail:
+        return False
+    c = tail[0]
+    k = 1 if c == " " and len(tail) > 1 else 0
+    for h in _OEJA_HONORIFICS:
+        if tail.startswith(h, k) and not any(tail.startswith(w, k) for w in _OEJA_NOT_HONORIFIC):
+            return True
+    if c in "아야" and _word_ends(tail, 1) and x + c not in _OEJA_COMMON_VOCATIVE:
+        return True
+    if c == "이" and len(tail) > 1 and _is_syllable_char(tail[1]) and x + c not in _OEJA_COMMON_I:
+        return True
+    if any(tail.startswith(t) for t in _OEJA_PERSON_TAILS + _OEJA_COPULA_TAILS):
+        return True
+    if c in "인일임" and _word_ends(tail, 1) and x + c not in _OEJA_COMMON_COPULA:
+        return True
+    return False
+
+
+# 좁은 자리 판정에서 '띄어쓰기·문장부호'로 남겨 두는 글자(이 밖의 낱말 글자가 아닌 글자는 구분자로 보고 건너뛴다).
+_OEJA_KEEP_PUNCT = frozenset(",.!?;:~…'\"()[]{}<>「」『』“”‘’、。，．！？")
+
+
+def _oeja_skippable(ch: str) -> bool:
+    return not ch.isspace() and ch not in _OEJA_KEEP_PUNCT and not is_word_char(ch)
 
 
 class _Person:
@@ -369,6 +474,7 @@ class NameMatcher:
         self.full_keys: dict[str, int] = {}     # 등록·과거 이름 전체
         part_keys: dict[str, int] = {}          # 성을 뺀 이름·이름 조각
         self.single_keys: dict[str, int] = {}   # 예전에 등록된 한 글자 이름(단독 낱말로만 찾는다)
+        self.oeja_keys: dict[str, int] = {}     # 외자 이름 글자("김솔"의 '솔' — 사람을 부르는 좁은 자리만, oeja_name_spot)
         self.names_of: dict[int, list[str]] = {}
         self._split_cache: dict[frozenset, tuple[NameMatcher, NameMatcher]] = {}
         for worker_id, names in people:
@@ -397,6 +503,8 @@ class NameMatcher:
                 for part in single_hangul_parts(name):
                     if part not in _GENERIC_NAMES:
                         self.single_keys.setdefault(part, label)
+                for part in oeja_given_parts(name):
+                    self.oeja_keys.setdefault(part, label)
         # 조각 키는 다른 사람의 등록 이름과 같으면 그 사람 것으로 둔다(등록 이름이 우선).
         self.keys = dict(self.full_keys)
         for k, label in part_keys.items():
@@ -420,7 +528,7 @@ class NameMatcher:
                     while end < len(clean) and unicodedata.category(clean[end]) in ("Mn", "Me"):
                         end += 1
                     spans.append((idx[m.start()], end, self.keys[m.group(0)], m.group(0)))
-        if self.single_keys:
+        if self.single_keys or self.oeja_keys:
             # 바로 앞뒤가 다른 이름 자리면 그 경계를 낱말 경계로 본다. 왜: 가린 뒤에는 그 이름이 별칭이 되고, 게이트는
             # 별칭 자리에서 글을 끊어 본다(leaks의 blank). 원문 "연지동"(이름 '연지', 외자 이름 '이동'의 '동')에서
             # 가리기는 '동' 앞이 글자라 두었는데, 게이트는 "근로자 A" 뒤의 '동'을 단독 낱말로 보아 막았다(라운드 4-3 —
@@ -429,14 +537,17 @@ class NameMatcher:
             name_ends = {e for _, e, _, _ in spans}
             for i, ch in enumerate(clean):
                 key = fold_char(ch)
-                label = self.single_keys.get(key)
-                if label is None:
+                broad = self.single_keys.get(key)
+                narrow = self.oeja_keys.get(key)
+                if broad is None and narrow is None:
                     continue
                 lo = i if i in name_ends else 0
                 hi = i + 1 if i + 1 in name_starts else len(clean)
-                if not one_char_name_spot(clean[lo:hi], i - lo):
-                    continue
-                spans.append((i, i + 1, label, key))
+                if broad is not None and one_char_name_spot(clean[lo:hi], i - lo):
+                    spans.append((i, i + 1, broad, key))
+                elif narrow is not None and oeja_name_spot(clean[lo:], i - lo):
+                    # 좁은 자리는 뒤따르는 말끝을 봐야 하므로 다음 이름 자리에서 끊지 않는다("솔이민지가"의 '솔').
+                    spans.append((i, i + 1, narrow, key))
         spans.sort()
         merged: list[tuple[int, int, int, str]] = []
         for s, e, label, key in spans:
@@ -477,9 +588,9 @@ class NameMatcher:
                 for folded, _, _ in fold_variants(piece, gate=True):
                     generic = _generic_spans(folded)
                     found.update(label for key, label in self.keys.items() if _occurs_as_name(folded, key, generic))
-            if self.single_keys:
+            if self.single_keys or self.oeja_keys:
                 found.update(label for s, e, label, key in self.find_keys(piece)
-                             if e - s == 1 and key in self.single_keys)
+                             if e - s == 1 and (key in self.single_keys or key in self.oeja_keys))
         return found
 
 
@@ -500,7 +611,24 @@ def deleted_name_keys(names: Iterable[str]) -> set[str]:
         if len(core) == 1 and core not in _GENERIC_NAMES:
             keys.add(core)
         keys.update(single_hangul_parts(name))
+        # 외자 이름 글자는 좁은 자리 규칙으로만 대조하도록 종류를 붙여 둔다(묘비 행의 HMAC 재료에 태그가 들어간다).
+        keys.update(_OEJA_TAG + g for g in oeja_given_parts(name))
     return {k for k in keys if k and k not in _GENERIC_NAMES}
+
+
+# 묘비 키의 종류 태그: 외자 이름 글자(좁은 자리 규칙 — oeja_name_spot). 키 자체에는 NUL이 들어갈 수 없어 다른 키의
+# HMAC과 겹치지 않는다. key_len은 1로 저장한다. 왜: 종류 없이 한 글자 키로 두면 묘비 게이트와 needs_review가 넓은 규칙
+# (단독 낱말·한 글자 조사)으로 봐서, 지운 '하늘'의 '늘' 때문에 "늘 손을 씻어요"가 영구히 막혔다(라운드 5-1).
+_OEJA_TAG = "\x00oeja:"
+
+
+def is_oeja_key(key: str) -> bool:
+    return key.startswith(_OEJA_TAG)
+
+
+def plain_key(key: str) -> str:
+    """묘비 키에서 종류 태그를 뗀 글자(평문 키 — 요청 안에서만 쓴다)."""
+    return key[len(_OEJA_TAG):] if key.startswith(_OEJA_TAG) else key
 
 
 # 묘비 키 앞 두 글자 HMAC의 입력 접두. 키 자체에는 NUL이 들어갈 수 없어 전체 키 HMAC과 겹치지 않는다.
@@ -579,8 +707,13 @@ class DeletedNames:
     def rows_for(employer_id: str, keys: Iterable[str]) -> list[tuple[int, str, str | None]]:
         """평문 키들 → (key_len, key_hmac, key_prefix) 행. 저장(record_deleted_names)·검사용 생성이 같은 규칙을 쓴다."""
         digest = deleted_name_hasher(employer_id)
-        return [(len(k), digest(k).hex(), digest(_prefix_material(k)).hex() if len(k) >= MIN_NAME_LEN else None)
-                for k in sorted(keys)]
+        out = []
+        for k in sorted(keys):
+            if is_oeja_key(k):
+                out.append((len(plain_key(k)), digest(k).hex(), None))  # 외자 이름 글자: 태그를 넣은 HMAC, 길이 1
+                continue
+            out.append((len(k), digest(k).hex(), digest(_prefix_material(k)).hex() if len(k) >= MIN_NAME_LEN else None))
+        return out
 
     @staticmethod
     def keycheck(employer_id: str) -> str:
@@ -621,11 +754,19 @@ class DeletedNames:
                     if self._match_at(folded, generic, i, n):
                         out.append((idx[i], ends[i + n - 1]))
         if 1 in self.lens:
-            for i, ch in enumerate(clean):
-                key = fold_char(ch)
-                if len(key) == 1 and one_char_name_spot(clean, i) and self._digest(key) in self.hashes:
+            for i in range(len(clean)):
+                if self._single_at(clean, i):
                     out.append((i, i + 1))
         return out
+
+    def _single_at(self, clean: str, i: int) -> bool:
+        """clean[i]가 묘비의 한 글자 키(넓은 규칙)나 외자 이름 글자 키(좁은 규칙)와 맞는 이름 자리인지."""
+        key = fold_char(clean[i])
+        if len(key) != 1:
+            return False
+        if one_char_name_spot(clean, i) and self._digest(key) in self.hashes:
+            return True
+        return oeja_name_spot(clean, i) and self._digest(_OEJA_TAG + key) in self.hashes
 
     def _digest_uncached(self, sub: str) -> bytes:
         if self._hasher is None:
@@ -667,9 +808,8 @@ class DeletedNames:
 
     def _hit_single(self, piece: str) -> bool:
         if 1 in self.lens:
-            for i, ch in enumerate(piece):
-                key = fold_char(ch)
-                if len(key) == 1 and one_char_name_spot(piece, i) and self._digest(key) in self.hashes:
+            for i in range(len(piece)):
+                if self._single_at(piece, i):
                     return True
         return False
 
@@ -733,6 +873,45 @@ def record_deleted_names(db: Session, employer_id: str, names: Iterable[str]) ->
         db.add(DeletedNameKey(employer_id=employer_id, key_len=key_len, key_hmac=h, key_prefix=prefix,
                               key_gen=check))
     return keys
+
+
+# 접기 갈래(textnorm.fold_variants gate=True)가 원문에 없던 글자를 만들 수 있는 경우: 'rn' → m, leetspeak(5·4·3·7·!·|
+# → s·a·e·t·l). 미리 거르기(keys_may_occur)는 이 글자들을 늘 있는 것으로 본다.
+_VARIANT_MADE_CHARS = frozenset("msaetl")
+
+
+def keys_may_occur(obj: Any, keys: Iterable[str]) -> bool:
+    """obj(문자열·dict·list)의 어떤 글에 keys(묘비 평문 키 — 종류 태그 포함 가능)의 글자가 모두 들어 있을 수 있는지.
+
+    근로자 삭제 때 플래그를 다시 매기기 전에 거르는 데 쓴다(필요 조건만 본다 — False면 그 키가 그 글에 있을 수 없다).
+    왜: 모든 직무·단계를 현재 명단으로 가린 뒤 묘비와 대조하느라 직무 300개 사업장에서 삭제 한 번이 8~10초 걸렸고,
+    그동안 다른 사업장의 쓰기가 'database is locked'로 실패했다(5차 검증 라운드 5-1 p_delperf·p_lock).
+    낱자모가 든 글(받침 조합이 갈래마다 다르다)은 거르지 않는다(늘 True).
+    """
+    plain = [set(plain_key(k)) for k in keys if k]
+    if not plain:
+        return False
+    found = False
+
+    def _check(t: str) -> str:
+        nonlocal found
+        if found or not t:
+            return t
+        chars: set[str] = set(_VARIANT_MADE_CHARS)
+        # 글자 집합만 보면 되므로 서로 다른 글자만 접는다. 보이지 않는 글자는 fold_char가 지우고, NFD 한글은 낱자모로
+        # 접혀 아래에서 거르지 않는 쪽(True)으로 간다 — clean_text(NFC)를 거치지 않아도 결과가 같다.
+        for ch in set(t):
+            for c in fold_char(ch):
+                if 0x1100 <= ord(c) <= 0x11FF:
+                    found = True
+                    return t
+                chars.add(c)
+        if any(k <= chars for k in plain):
+            found = True
+        return t
+
+    _walk(obj, _check)
+    return found
 
 
 def _as_people(names) -> list[tuple[str | None, list[str]]]:
@@ -812,7 +991,7 @@ class Pseudonymizer:
         self._alias_of: dict[tuple[int, str], str] = {}
         self._info: dict[str, _AliasInfo] = {}   # 별칭 글자("A") → 정보
         self._written: set[str] = set()          # 본문에 이미 있던 별칭 모양의 글자(대문자)
-        self._name_keys = set(self.matcher.keys) | set(self.matcher.single_keys)
+        self._name_keys = set(self.matcher.keys) | set(self.matcher.single_keys) | set(self.matcher.oeja_keys)
         # 가리기 전 원문에서 '현재 이름 자리 밖으로 뻗은' 묘비 키를 봤는지(mask 참고). 게이트가 함께 본다.
         self._deleted_pre = False
         # 호출한 쪽이 이 요청의 AI 호출을 막아 둔 사유(예: 직무에 '삭제된 이름이 남음' 플래그 — hold 참고).
@@ -903,9 +1082,12 @@ class Pseudonymizer:
             # (fail-closed — 요청은 규칙 폴백, mentions_deleted가 needs_review를 켠다). 현재 이름 자리 안에 든 자리
             # ("김민지" 속 삭제된 '민지')만 현재 이름으로 가려 보낸다. 현재 이름과 겹치지 않는 자리는 가린 글에 그대로
             # 남아 게이트가 본다.
+            # 현재 이름과 겹치지 않는 묘비 자리도 여기서 막는다. 왜: 가린 뒤에는 이웃 이름이 별칭이 되고 게이트가 별칭
+            # 자리에서 글을 끊어 보므로, "솔이민지가"(지운 김솔, 남은 김민지)의 '솔이'가 조각 끝에서 낱말이 끝난 것처럼
+            # 보여 좁은 자리 규칙을 빠져나갈 수 있다(라운드 5-1). 원문 기준으로 걸리면 그대로 막는다(fail-closed).
             cur = [(s, e) for s, e, _ in spans]
             for hs, he in self.deleted.hit_ranges(clean):
-                if any(hs < e and s < he and not (s <= hs and he <= e) for s, e in cur):
+                if not any(s <= hs and he <= e for s, e in cur):
                     self._deleted_pre = True
                     break
         starts = {s for s, _, _ in spans}
