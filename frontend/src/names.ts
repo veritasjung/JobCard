@@ -126,4 +126,4 @@ export function oneCharHangulPart(name: string): string {
 
 export const ONE_CHAR_PART_MESSAGE =
   "이름에 따로 부르는 한 글자 조각이 있어요(예: '민 팀장', '민 파트장', '민AB', 'Lee 민'). 한 글자는 AI로 보낼 때 가릴 수 없어요. " +
-  "성과 이름을 함께(예: 김민) 쓰고, 직함·부서·구별 표시는 메모에 적어 주세요.";
+  "성과 이름을 붙여(예: 김민·김민지) 쓰고, 직함·부서·구별 표시는 메모에 적어 주세요.";

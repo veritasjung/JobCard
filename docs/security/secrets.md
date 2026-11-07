@@ -110,6 +110,12 @@ compose에는 하위호환을 위해 `JOBCARD_SECRET: "${JOBCARD_SECRET:-}"` 줄
 플래그가 켜진 직무·단계·메모는 교체와 상관없이 계속 AI·TTS에서 빠지고, 교체 뒤에는 플래그를 다시 계산하지 않는다.
 그 사업장의 플래그가 켜진 글을 사업주와 함께 고친 뒤 낡은 묘비를 지워 AI를 다시 켠다:
 `docker compose exec backend python manage.py forget-stale-deleted-names --dry-run` (대상 확인) → `--dry-run` 없이 실행.
+이 명령은 **교체 전 시크릿으로 만든 묘비만** 지운다(행마다 남긴 키 세대 `key_gen`으로 가린다). 교체 **뒤에** 지운 근로자의
+묘비는 지금 시크릿으로 만든 정상 묘비라 남고, 그 이름은 forget 뒤에도 계속 AI·TTS에서 막힌다.
+이름 확인 플래그는 기본으로 그대로 둔다(fail-closed) — forget 전에 고친 글은 사업주가 한 번 더 저장하면 지금 묘비로 다시
+계산되어 풀린다. 플래그 켜진 글을 **모두** 고쳤다면 `--recompute-flags`를 붙여 바로 다시 계산할 수 있다. 교체 전에 지운
+이름이 고치지 않은 글에 남아 있으면 forget 뒤에는 그 이름을 알아보지 못하므로(다시 계산하면 그 플래그도 꺼진다),
+forget 전에 플래그 켜진 글을 먼저 고친다.
 
 1. 공지 후 점검 시간에 새 값을 만든다:
    `python -c "import secrets; print(secrets.token_urlsafe(48))" > secrets/jobcard_secret.txt`

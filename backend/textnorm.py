@@ -342,12 +342,23 @@ def _compose_jamo(chars: list[str], starts: list[int], ends: list[int],
 _I_LIKE = frozenset("lI1|ǀıӏ丨¦│｜")
 
 
-def _fold_raw(clean: str, jamo_i: bool = False) -> tuple[list[str], list[int], list[int], bool]:
+# 게이트 갈래에서만 's'로 읽는 숫자·기호("5mith"·"$mith" → smith — 라운드 4-3 a4_variants). 가리기에는 쓰지 않는다:
+# "5개"·"$5" 같은 글이 이름 조각과 맞아 가려지면 오탐이 늘기 때문이다. 걸리면 가리지 않고 막는다.
+_S_LIKE = frozenset("5$＄５")
+
+
+def _fold_raw(clean: str, jamo_i: bool = False,
+              s_like: bool = False) -> tuple[list[str], list[int], list[int], bool]:
     chars: list[str] = []
     starts: list[int] = []
     ends: list[int] = []
     has_jamo = False
     for i, ch in enumerate(clean):
+        if s_like and ch in _S_LIKE:
+            chars.append("s")
+            starts.append(i)
+            ends.append(i + 1)
+            continue
         if jamo_i and chars and _is_cho(chars[-1]) and ch in _I_LIKE:
             chars.append("ᅵ")
             starts.append(i)
@@ -515,8 +526,9 @@ def fold_variants(clean: str, gate: bool = False) -> list[tuple[str, list[int], 
     만들면 어느 쪽을 골라도 다른 쪽에서 이름을 놓친다. 'rn'도 m으로 읽힐 수도 그대로일 수도 있다. 가리기·최종 게이트·
     묘비 대조는 모든 갈래를 본다.
     gate=True(최종 게이트·묘비·TTS 게이트)면 음절 사이 ASCII 글자·숫자를 지운 갈래와 초성 뒤 세로줄 글자를 ㅣ로 읽은
-    갈래도 더한다("민0지", "민ㅈl" — 라운드 4-2). 가리기에는 쓰지 않는다 — "알바2호"가 다른 근로자 "알바1호"의 조각
-    키와 맞아 엉뚱한 사람 별칭으로 바뀔 수 있어서다. 그래서 이 꼴은 가리지 않고 게이트가 막는다.
+    갈래, 5·$를 s로 읽은 갈래도 더한다("민0지", "민ㅈl" — 라운드 4-2, "5mith" — 라운드 4-3). 가리기에는 쓰지
+    않는다 — "알바2호"가 다른 근로자 "알바1호"의 조각 키와 맞아 엉뚱한 사람 별칭으로 바뀔 수 있어서다. 그래서 이
+    꼴은 가리지 않고 게이트가 막는다.
     """
     raws = [_fold_raw(clean)]
     if gate:
@@ -524,6 +536,8 @@ def fold_variants(clean: str, gate: bool = False) -> list[tuple[str, list[int], 
         alt = _fold_raw(clean, jamo_i=True)
         if alt[0] != raws[0][0]:
             raws.append(alt)
+        if any(ch in _S_LIKE for ch in clean):
+            raws.append(_fold_raw(clean, s_like=True))  # "5mith"·"$mith" → smith
     branches = []
     for chars, starts, ends, has_jamo in raws:
         if has_jamo:
@@ -747,18 +761,37 @@ def _surname_exception(parts: list[str]) -> bool:
     return parts[i] in SURNAMES_1 and _given_like(parts[1 - i])
 
 
-def _soft_singles(name: str) -> list[str]:
-    """한 덩어리 두 글자 이름이 군·양·형·샘으로 끝나면 앞 글자("민군" → "민")."""
+# 외자 이름(성 + 한 글자 이름, "김솔") 규칙에서 이름 글자로 두지 않는 글자: 호격·말끝 글자 자체("진아"의 '아'는
+# "아, 컵"·"아가"처럼 거의 모든 글에 걸린다). _HIGH_COLLISION_1과 함께 뺀다.
+_GIVEN_1_SKIP = frozenset("아야요")
+
+
+def _soft_singles(name: str, given_1: bool = True) -> list[str]:
+    """한 덩어리 두 글자 이름에서 사람들이 따로 부르는 한 글자.
+
+    - 군·양·형·샘으로 끝나면 앞 글자("민군" → "민").
+    - 첫 글자가 한 글자 성이면 둘째 글자(외자 이름 "김솔" → "솔"). 왜: 사람들은 외자 이름을 이름 글자로만 부른다
+      ("솔아, 컵을 닦아"·"솔이가 옮긴다"·"뷁한테 준다"). 이 글자가 가림 키에도 묘비에도 없어 등록·삭제·기존 DB 모든
+      경우에 AI·Google TTS로 그대로 나갔다(5차 검증 라운드 4-3 f10_oeja). 띄어 쓴 "김 솔"은 등록을 거절하면서 "성과
+      이름을 함께(예: 김민)" 쓰라고 안내했으니, 안내대로 붙여 쓴 꼴부터 막혀야 한다. 둘째 글자가 흔한 낱말·조사·호격
+      글자면(이·수·나·아·야 …) 거의 모든 문장에 걸리므로 넣지 않는다. 이 키는 privacy가 한 글자 이름 자리(단독·조사·
+      호격 — one_char_name_spot)에서만 가린다.
+    """
     tokens = [t for t in name_tokens(name or "") if t]
     if len(tokens) != 1:
         return []
     t = tokens[0]
-    if _all_hangul(t) and len(t) == 2 and t[1] in _SOFT_HONORIFIC_1 and t[0] not in _HIGH_COLLISION_1:
-        return [fold(t[0])]
-    return []
+    if not (_all_hangul(t) and len(t) == 2):
+        return []
+    out: list[str] = []
+    if t[1] in _SOFT_HONORIFIC_1 and t[0] not in _HIGH_COLLISION_1:
+        out.append(fold(t[0]))
+    if given_1 and t[0] in SURNAMES_1 and t[1] not in _HIGH_COLLISION_1 and t[1] not in _GIVEN_1_SKIP             and t[1] not in _SOFT_HONORIFIC_1:
+        out.append(fold(t[1]))
+    return out
 
 
-def single_hangul_parts(name: str) -> list[str]:
+def single_hangul_parts(name: str, given_1: bool = True) -> list[str]:
     """이름에서 사람들이 따로 부를 수 있는 '한 글자 한글 조각'들(비교 사본 꼴). 없으면 빈 목록.
 
     왜: 핵심 길이 검사(name_core)는 가장 긴 덩어리만 봐서 "민 팀장"·"민AB"·"Lee 민"·"민 주방"이 통과했고, 사람들이
@@ -770,6 +803,9 @@ def single_hangul_parts(name: str) -> list[str]:
     - 한글 덩어리 끝의 호칭·직함(DESCRIPTOR_WORDS, 씨·님·쌤)은 떼고 본다("민팀장"·"민쌤" → "민").
     - 띄어 쓴 낱자모는 먼저 음절로 묶는다("ㅁ ㅣ ㄴ 팀장" → "민").
     - 한 덩어리 두 글자 이름이 군·양·형·샘으로 끝나면 앞 글자도 넣는다("민군" → "민").
+    - 한 덩어리 두 글자 이름의 첫 글자가 한 글자 성이면 둘째 글자도 넣는다(외자 이름 "김솔" → "솔", 라운드 4-3).
+      given_1=False면 이 규칙을 뺀다 — 사업주 화면 경고(privacy.is_ambiguous_name)는 "서연"·"민지"처럼 첫 글자가 성과
+      같은 흔한 두 글자 이름까지 경고하지 않도록 이 규칙을 쓰지 않는다.
     privacy가 이 글자들을 한 글자 이름 키(단독·조사 결합 자리)로 가리고 묘비에도 남긴다("응우옌 반 안"의 "안").
     """
     parts = _called_parts(name)
@@ -780,7 +816,7 @@ def single_hangul_parts(name: str) -> list[str]:
                 f = fold(t)
                 if f not in out:
                     out.append(f)
-    for f in _soft_singles(name):
+    for f in _soft_singles(name, given_1):
         if f not in out:
             out.append(f)
     return out

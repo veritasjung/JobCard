@@ -810,11 +810,12 @@ def test_delete_scrub_handles_overlaps_and_common_words():
     """scrub_names_detail은 이제 글을 고치지 않는다(라운드 3). 확인 필요 여부는 최종 게이트와 같게 판정한다:
     남은 근로자 명단으로 먼저 가린 뒤 삭제된 사람의 키가 남았는지 본다."""
     from privacy import NameMatcher, scrub_names_detail
-    # 남은 근로자 이름이 겹쳐 그 자리가 가려지면 삭제된 이름 조각도 함께 가려진다 — AI로 나갈 것이 없다.
+    # 남은 근로자 이름과 삭제된 이름이 걸쳐만 있으면 어느 사람 이름인지 알 수 없어 확인 필요로 본다(라운드 4-3
+    # a2_overlap — 예전에는 남은 사람 이름으로 가려 플래그 없이 보냈고, "유진아"가 남은 '진아'로 되돌려졌다).
     m = NameMatcher([("keep", ["수민"]), ("del", ["민지"])])
-    assert scrub_names_detail("수민지 확인", m, {1}) == ("수민지 확인", False)
+    assert scrub_names_detail("수민지 확인", m, {1}) == ("수민지 확인", True)
     m = NameMatcher([("keep", ["지수"]), ("del", ["민지"])])
-    assert scrub_names_detail("민지수가 컵을", m, {1}) == ("민지수가 컵을", False)
+    assert scrub_names_detail("민지수가 컵을", m, {1}) == ("민지수가 컵을", True)
     # 남은 근로자의 이름 안에 통째로 들어 있으면 그 사람 이름으로 가린다.
     m = NameMatcher([("del", ["민지"]), ("keep", ["김민지"])])
     assert scrub_names_detail("민지와 김민지는", m, {0}) == ("민지와 김민지는", False)
@@ -836,8 +837,9 @@ def test_delete_with_overlap_and_common_word_end_to_end(client, capture):
     _create_worker(client, token, "지수")
     t1 = client.post("/api/tasks", json={"raw_input": "민지수가 컵을 닦아요"}, headers=auth(token)).json()
     r = client.delete(f"/api/workers/{w_del}", headers=auth(token))
-    # 남은 '지수'로 가리면 삭제된 '민지'가 남지 않는다 — 글도 플래그도 그대로다.
-    assert r.json()["name_mentions"] == []
+    # 남은 '지수'와 삭제된 '민지'가 걸쳐만 있다 — 어느 사람 이름인지 알 수 없어 확인 필요로 알린다(라운드 4-3
+    # a2_overlap: 예전에는 남은 '지수'로 가려 플래그 없이 보냈다). 글은 그대로다.
+    assert [m.get("task_id") for m in r.json()["name_mentions"]] == [t1["id"]]
     with SessionLocal() as db:
         assert db.get(Task, t1["id"]).raw_input == "민지수가 컵을 닦아요"
 
@@ -1669,7 +1671,7 @@ def test_r41_migrations_have_a_single_head_after_dev_merge():
     """라운드 4-1(minor): dev의 0005_access_code_cipher와 이 브랜치의 0005가 둘 다 0004에서 갈라져 head가 둘이었다."""
     import db_migrate
     script = db_migrate._script()
-    assert list(script.get_heads()) == ["0007_deleted_name_keys"]
+    assert list(script.get_heads()) == ["0008_deleted_name_key_gen"]  # 라운드 4-3: 묘비 키 세대 컬럼
     chain = [r.revision for r in script.walk_revisions()]
     assert chain.index("0005_access_code_cipher") > chain.index("0006_worker_name_history")
 
@@ -1912,9 +1914,13 @@ def test_r42_deleted_name_containing_a_current_given_name_is_flagged(client, cap
 
 
 def test_r42_overlapping_deleted_and_current_names_keep_old_behaviour():
-    """삭제 이름이 현재 이름 자리 안에 들거나 걸쳐만 있으면 현재 이름으로 가려 보낸다(예전 판정 유지)."""
+    """삭제 이름이 현재 이름 자리 안에 들면 현재 이름으로 가려 보낸다(예전 판정 유지).
+
+    라운드 4-3(a2_overlap)부터 '걸쳐만 있는' 자리("수민지" — 남은 '수민'과 삭제된 '민지')는 막는다: "유진아"(삭제된
+    유진·남은 진아)와 모양이 같아 어느 사람 이름인지 알 수 없고, 남은 사람 이름으로 가리면 삭제 이름이 플래그 없이
+    남은 사람 실명으로 되돌려졌다(test_r43_partial_overlap_with_deleted_name_blocks_and_flags)."""
     tomb = DeletedNames.from_names("emp-r42", ["민지"])
-    assert not Pseudonymizer([("k", ["수민"])], deleted=tomb).mentions_deleted("수민지 확인")
+    assert Pseudonymizer([("k", ["수민"])], deleted=tomb).mentions_deleted("수민지 확인")
     assert not Pseudonymizer([("k", ["김민지"])], deleted=tomb).mentions_deleted("김민지가 와요")
     assert Pseudonymizer([("k", ["김민지"])], deleted=DeletedNames.from_names("emp-r42", ["박민지수"])
                          ).mentions_deleted("민지수가 와요")
@@ -2044,3 +2050,276 @@ def test_r42_pre_mask_tombstone_check_is_fast_enough():
     out = p.mask(text)
     assert time.perf_counter() - started < 3.0
     assert "근로자" in out
+
+
+# --- 5차 검증 라운드 4-3 (독립 검증 3회차, 49a1937 기준) ----------------------------------------------
+#
+# 재현 스크립트: scratchpad/fuzz_0.2/r4_3_0(f10_oeja·f13_legacy), r4_3_1(a2_overlap·a4_variants),
+# r4_3_2(rotate2). 누출 2건(외자 이름의 이름 글자, 시크릿 교체 뒤 지운 근로자 묘비가 forget에 지워짐), 별칭 복원 1건
+# (삭제 이름과 남은 이름이 걸쳐 있음), minor 2건(5·$ 대체, forget 뒤 플래그).
+
+
+def _google_spy(monkeypatch, tmp_path) -> list[str]:
+    import main
+    import tts
+    monkeypatch.setenv("TTS_CACHE_DIR", str(tmp_path))
+    tts._reset_state()
+    sent: list[str] = []
+
+    def fake_google(text, out_path):
+        sent.append(text)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"mp3")
+    monkeypatch.setattr(tts, "_synthesize_google", fake_google)
+    monkeypatch.setattr(main, "synthesize_tts", tts.synthesize_tts)
+    return sent
+
+
+OEJA = [("김솔", "솔"), ("박뷁", "뷁"), ("이별", "별"), ("최휑", "휑"), ("김민", "민")]
+
+
+def test_r43_oeja_given_char_is_a_single_key():
+    from privacy import is_ambiguous_name
+    from textnorm import single_hangul_parts
+    for name, given in OEJA:
+        assert given in single_hangul_parts(name), name
+        tomb = DeletedNames.from_names("emp-r43", [name])
+        assert tomb.hit(f"{given}이가 상자를 옮긴다.") and tomb.hit(f"{given}아, 컵을 닦아."), name
+    # 흔한 낱말·조사·호격 글자는 키로 두지 않는다(거의 모든 문장에 걸린다).
+    assert single_hangul_parts("이수") == [] and single_hangul_parts("진아") == [] and single_hangul_parts("하나") == []
+    # 사업주 화면 경고는 첫 글자가 성과 같은 흔한 두 글자 이름까지 띄우지 않는다.
+    assert not is_ambiguous_name("서연") and not is_ambiguous_name("김솔")
+    # 다른 낱말 속 글자는 가리지 않는다.
+    p = Pseudonymizer([("w", ["김솔"])])
+    assert p.mask("솔방울을 주워요.") == "솔방울을 주워요."
+    assert "솔" not in p.mask("솔아, 컵을 닦아. 솔이가 상자를 옮긴다. 솔한테 줘.")
+
+
+@pytest.mark.parametrize("name,given", OEJA)
+def test_r43_oeja_name_does_not_reach_ai_or_google(client, capture, monkeypatch, tmp_path, name, given):
+    """라운드 4-3(major, f10_oeja): 붙여 쓴 외자 이름("김솔")의 이름 글자('솔')가 가림 키에도 묘비에도 없어
+    "솔아, 컵을 닦아"·"솔이가 옮긴다"가 decompose·map_symbols와 Google TTS로 그대로 나갔다(등록·삭제 모두)."""
+    google = _google_spy(monkeypatch, tmp_path)
+    token = _new_employer(client)
+    wid = _create_worker(client, token, name)
+    r = client.post("/api/tasks", json={"raw_input": f"{given}아, 컵을 닦아. {given}이가 상자를 옮긴다."},
+                    headers=auth(token))
+    assert r.status_code == 201, r.text
+    tid = r.json()["id"]
+    # 되돌린 결과(사업주 화면)는 원래 글이다.
+    assert r.json()["steps"][0]["sentence"].startswith(f"{given}아"), r.json()["steps"]
+    client.post(f"/api/tasks/{tid}/steps", json={"sentence": f"{given}이가 바닥을 쓸어요."}, headers=auth(token))
+    client.post(f"/api/tasks/{tid}/publish", headers=auth(token))
+    blob = json.dumps(capture.calls, ensure_ascii=False)
+    assert f"{given}아" not in blob and f"{given}이가" not in blob, blob
+    assert not any(given in s for s in google), google
+    # 삭제 뒤에도 묘비가 이름 글자를 막는다.
+    r = client.delete(f"/api/workers/{wid}", headers=auth(token)).json()
+    assert {m.get("task_id") for m in r["name_mentions"]} == {tid}
+    capture.calls.clear()
+    google.clear()
+    r = client.post("/api/tasks", json={"raw_input": f"{given}이가 상자를 옮긴다."}, headers=auth(token))
+    assert r.status_code == 422
+    client.post(f"/api/tasks/{tid}/steps", json={"sentence": f"{given}한테 물어봐요."}, headers=auth(token))
+    blob = json.dumps(capture.calls, ensure_ascii=False)
+    assert f"{given}이가" not in blob and f"{given}한테" not in blob, blob
+    assert not any(given in s for s in google), google
+
+
+def test_r43_legacy_oeja_name_in_db_is_masked(client, capture, monkeypatch, tmp_path):
+    """라운드 4-3(f13_legacy): 기존 DB의 '김뷁'도 이름 글자 '뷁'이 5개 문장 모두 누출됐다."""
+    google = _google_spy(monkeypatch, tmp_path)
+    token = _new_employer(client)
+    wid = _create_worker(client, token, "김민지")
+    with SessionLocal() as db:
+        db.get(Worker, wid).display_name = "김뷁"
+        db.commit()
+    texts = ["뷁아, 컵을 닦아.", "뷁이가 상자를 옮긴다.", "뷁한테 준다.", "뷁 씨가 와요.", "뷁이랑 같이 접어요."]
+    r = client.post("/api/tasks", json={"raw_input": " ".join(texts)}, headers=auth(token))
+    assert r.status_code == 201, r.text
+    for t in texts:
+        client.post(f"/api/tasks/{r.json()['id']}/steps", json={"sentence": t}, headers=auth(token))
+    blob = json.dumps(capture.calls, ensure_ascii=False)
+    assert "뷁" not in blob, blob
+    assert not any("뷁" in s for s in google), google
+
+
+OVERLAP = [("최유진", "박진아", "유진아, 컵 좀 닦아 줘."), ("이서연", "김연아", "서연아 컵을 닦아."),
+           ("김수민", "이민아", "수민아 쟁반 들어."), ("박지민", "김민수", "지민수 씨에게 컵을.")]
+
+
+@pytest.mark.parametrize("gone_name,kept_name,text", OVERLAP)
+def test_r43_partial_overlap_with_deleted_name_blocks_and_flags(client, capture, monkeypatch, gone_name,
+                                                                kept_name, text):
+    """라운드 4-3(major, a2_overlap): 삭제된 최유진의 '유진'과 남은 박진아의 '진아'가 걸친 "유진아"를 남은 사람
+    이름으로 가려, 플래그가 안 켜지고 '유근로자 A'가 AI로 갔으며 응답의 별칭이 남은 사람 실명('진아에게')으로
+    되돌려 저장됐다. 이제 걸친 자리도 삭제된 이름으로 보고 막는다(needs_review)."""
+    def echo(raw_input, context=None):
+        capture.calls.append(("decompose", {"raw_input": raw_input, "context": context}))
+        return {"task_title": "직무", "steps": [
+            {"order": 1, "sentence": raw_input, "action_type": "move", "symbol_query": ["컵"], "keywords": []},
+            {"order": 2, "sentence": "근로자 A에게 컵을 주세요.", "action_type": "move", "symbol_query": ["컵"],
+             "keywords": []}]}
+    monkeypatch.setattr(ai_client, "decompose", echo)
+    token = _new_employer(client)
+    gone = _create_worker(client, token, gone_name)
+    _grant(client, token, gone)
+    kept = _create_worker(client, token, kept_name)
+    _grant(client, token, kept)
+    task = client.post("/api/tasks", json={"raw_input": text}, headers=auth(token)).json()
+    r = client.delete(f"/api/workers/{gone}", headers=auth(token)).json()
+    assert {m.get("task_id") for m in r["name_mentions"]} == {task["id"]}
+    assert client.get(f"/api/tasks/{task['id']}", headers=auth(token)).json()["name_review"] is True
+    capture.calls.clear()
+    r = client.post("/api/tasks", json={"raw_input": text}, headers=auth(token))
+    assert r.status_code == 422
+    assert capture.calls == [], capture.calls
+    # 남은 사람의 이름만 쓴 글은 평소처럼 가려 보내고 되돌린다.
+    r = client.post("/api/tasks", json={"raw_input": f"{kept_name}에게 컵을 줘요."}, headers=auth(token))
+    assert r.status_code == 201 and kept_name not in json.dumps(capture.calls, ensure_ascii=False)
+    assert r.json()["steps"][1]["sentence"] == f"{kept_name}에게 컵을 주세요."
+
+
+def test_r43_s_like_digits_and_symbols_are_gated_not_masked():
+    """라운드 4-3(minor, a4_variants): '5mith'·'$mith'가 삭제 이름·TTS 게이트를 빠져나갔다. 게이트 갈래에서만 s로 읽는다."""
+    tomb = DeletedNames.from_names("emp-r43", ["John Smith"])
+    for t in ("5mith에게 컵을 줘요.", "$mith에게 컵을 줘요.", "＄mith 씨", "５MITH"):
+        assert tomb.hit(t), t
+    assert not tomb.hit("컵 5개와 $3을 줘요.")
+    p = Pseudonymizer([("w", ["John Smith"])])
+    assert p.speech_blocked("5mith에게 컵을 줘요.") == "name"
+    # 가리기에는 쓰지 않는다(오탐을 늘리지 않는다) — 대신 게이트가 막는다.
+    assert p.mask("컵 5개") == "컵 5개"
+
+
+def _rotation_employer(client, prefix: str):
+    import manage
+    login = f"{prefix}-{uuid.uuid4().hex[:8]}"
+    manage.create_employer(login, "", "키 교체 4-3", "correct-horse-1")
+
+    def login_token():
+        r = client.post("/api/auth/login", json={"login_id": login, "password": "correct-horse-1"})
+        assert r.status_code == 200, r.text
+        return r.json()["token"]
+    return login_token
+
+
+def _rotate_secret(monkeypatch):
+    import auth as auth_module
+    monkeypatch.setenv("JOBCARD_SECRET", "rotated-secret-r43-" + "y" * 40)
+    auth_module.reset_secret_cache()
+
+
+def _fix_task_text(client, token, task_id):
+    client.patch(f"/api/tasks/{task_id}", json={"raw_input": "컵을 받아요. 상자를 접어요."}, headers=auth(token))
+    for s in client.get(f"/api/tasks/{task_id}", headers=auth(token)).json()["steps"]:
+        client.patch(f"/api/tasks/{task_id}/steps/{s['id']}", json={"sentence": "컵을 받아요."}, headers=auth(token))
+
+
+def test_r43_forget_stale_keeps_tombstones_made_after_rotation(client, capture, monkeypatch, tmp_path):
+    """라운드 4-3(major, rotate2.py): 시크릿 교체 뒤에 지운 근로자의 묘비(새 시크릿의 정상 묘비)까지 forget이 지워,
+    그 이름('Sofia'·'Petrova')이 decompose·map_symbols·search와 Google TTS로 그대로 나갔다. 이제 옛 세대 행만 지운다."""
+    import manage
+    google = _google_spy(monkeypatch, tmp_path)
+    login_token = _rotation_employer(client, "rot43")
+    token = login_token()
+    old = _create_worker(client, token, "최유리")
+    _grant(client, token, _create_worker(client, token, "박서준"))
+    x = _create_worker(client, token, "Sofia Petrova")
+    task = client.post("/api/tasks", json={"raw_input": "유리한테 컵을 받아요. 상자를 접어요."}, headers=auth(token)).json()
+    assert client.delete(f"/api/workers/{old}", headers=auth(token)).status_code == 200
+    _rotate_secret(monkeypatch)
+    token = login_token()
+    assert client.delete(f"/api/workers/{x}", headers=auth(token)).status_code == 200
+    with SessionLocal() as db:
+        emp_id = db.get(Task, task["id"]).employer_id
+        gens = db.scalars(select(DeletedNameKey.key_gen).where(DeletedNameKey.employer_id == emp_id)).all()
+    assert gens and all(gens) and len(set(gens)) == 2
+    _fix_task_text(client, token, task["id"])
+    manage.forget_stale_deleted_names(dry_run=False)
+    with SessionLocal() as db:
+        assert not manage.stale_deleted_name_employers(db)
+        gens = db.scalars(select(DeletedNameKey.key_gen).where(DeletedNameKey.employer_id == emp_id)).all()
+    assert gens and len(set(gens)) == 1
+    capture.calls.clear()
+    google.clear()
+    r = client.post("/api/tasks", json={"raw_input": "Sofia가 컵을 닦아요. 상자를 접어요."}, headers=auth(token))
+    assert r.status_code == 422
+    client.post(f"/api/tasks/{task['id']}/steps", json={"sentence": "Petrova 씨에게 물어봐요."}, headers=auth(token))
+    client.post("/api/aac/search", json={"query": "Sofia 컵"}, headers=auth(token))
+    blob = json.dumps(capture.calls, ensure_ascii=False).lower()
+    assert "sofia" not in blob and "petrova" not in blob, blob
+    assert not any("Sofia" in g or "Petrova" in g for g in google), google
+    # 이름 없는 새 글은 AI가 다시 켜진다(묘비가 더 낡지 않았다).
+    capture.calls.clear()
+    r = client.post("/api/tasks", json={"raw_input": "바닥을 쓸어요. 끝"}, headers=auth(token))
+    assert r.status_code == 201 and [c[0] for c in capture.calls][:1] == ["decompose"], capture.calls
+
+
+def test_r43_forget_keeps_flags_by_default_and_recompute_clears_fixed_text_only(client, capture, monkeypatch,
+                                                                                tmp_path):
+    """라운드 4-3(minor, rotate2.py): 교체 뒤 고친 글의 플래그가 forget 뒤에도 남았다. 기본은 그대로 둔다(fail-closed —
+    옛 세대 묘비를 지우면 고치지 않은 글의 옛 이름을 알아볼 수 없다). --recompute-flags면 남은(지금 세대) 묘비로 다시
+    계산한다 — 고친 글은 풀리고, 교체 뒤 지운 이름이 남은 글은 켜진 채 남는다."""
+    import manage
+    _google_spy(monkeypatch, tmp_path)
+    login_token = _rotation_employer(client, "rot43b")
+    token = login_token()
+    old = _create_worker(client, token, "최유리")
+    x = _create_worker(client, token, "Sofia Petrova")
+    fixed = client.post("/api/tasks", json={"raw_input": "유리한테 컵을 받아요. 상자를 접어요."}, headers=auth(token)).json()
+    kept = client.post("/api/tasks", json={"raw_input": "Sofia가 컵을 닦아요. 끝"}, headers=auth(token)).json()
+    assert client.delete(f"/api/workers/{old}", headers=auth(token)).status_code == 200
+    _rotate_secret(monkeypatch)
+    token = login_token()
+    assert client.delete(f"/api/workers/{x}", headers=auth(token)).status_code == 200
+    _fix_task_text(client, token, fixed["id"])
+    assert client.get(f"/api/tasks/{fixed['id']}", headers=auth(token)).json()["name_review"] is True
+    manage.forget_stale_deleted_names(dry_run=False)
+    assert client.get(f"/api/tasks/{fixed['id']}", headers=auth(token)).json()["name_review"] is True
+    with SessionLocal() as db:
+        emp_id = db.get(Task, fixed["id"]).employer_id
+        released = manage._recompute_review_flags(db, emp_id)
+        db.commit()
+        media.release(db, released, unlink_tts=True)
+    assert client.get(f"/api/tasks/{fixed['id']}", headers=auth(token)).json()["name_review"] is False
+    assert client.get(f"/api/tasks/{kept['id']}", headers=auth(token)).json()["name_review"] is True
+
+
+def test_r43_forget_with_recompute_flags_option(client, capture, monkeypatch, tmp_path):
+    """--recompute-flags를 붙여 forget하면 같은 실행에서 고친 글의 플래그가 풀린다."""
+    import manage
+    _google_spy(monkeypatch, tmp_path)
+    login_token = _rotation_employer(client, "rot43c")
+    token = login_token()
+    old = _create_worker(client, token, "최유리")
+    task = client.post("/api/tasks", json={"raw_input": "유리한테 컵을 받아요. 상자를 접어요."}, headers=auth(token)).json()
+    assert client.delete(f"/api/workers/{old}", headers=auth(token)).status_code == 200
+    _rotate_secret(monkeypatch)
+    token = login_token()
+    _fix_task_text(client, token, task["id"])
+    assert client.get(f"/api/tasks/{task['id']}", headers=auth(token)).json()["name_review"] is True
+    manage.main(["forget-stale-deleted-names", "--recompute-flags"])
+    assert client.get(f"/api/tasks/{task['id']}", headers=auth(token)).json()["name_review"] is False
+
+
+def test_r43_key_gen_migration_backfills_single_generation(tmp_path):
+    """0008: 확인값 행이 하나뿐인 사업장의 예전 행은 그 값으로 채우고, 둘 이상이면(이미 교체함) 비워 둔다."""
+    from sqlalchemy import create_engine, text
+    import db_migrate
+    engine = create_engine(f"sqlite:///{tmp_path}/m.db")
+    db_migrate.upgrade_to_head(engine)
+    db_migrate.downgrade(engine, "0007_deleted_name_keys")
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO employers (id, login_id, name, org_name, password_hash, workplace_code, "
+                          "created_at) VALUES ('e1','a','a','a','x','C1', CURRENT_TIMESTAMP), "
+                          "('e2','b','b','b','x','C2', CURRENT_TIMESTAMP)"))
+        for i, (emp, kl, h) in enumerate([("e1", 0, "k1"), ("e1", 3, "h1"), ("e2", 0, "k2"), ("e2", 0, "k3"),
+                                          ("e2", 3, "h2")]):
+            conn.execute(text("INSERT INTO deleted_name_keys (id, employer_id, key_len, key_hmac, created_at) "
+                              "VALUES (:i, :e, :l, :h, CURRENT_TIMESTAMP)"), {"i": f"r{i}", "e": emp, "l": kl, "h": h})
+    db_migrate.upgrade_to_head(engine)
+    with engine.connect() as conn:
+        got = dict(conn.execute(text("SELECT key_hmac, key_gen FROM deleted_name_keys")).all())
+    assert got == {"k1": "k1", "h1": "k1", "k2": None, "k3": None, "h2": None}
+    assert db_migrate.is_at_head(engine)

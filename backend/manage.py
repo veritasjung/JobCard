@@ -11,7 +11,7 @@
     docker compose exec backend python manage.py purge [--dry-run]   # 보존기간 지난 데이터 삭제(평소에는 scheduler 서비스가 매일 한다)
     docker compose exec backend python manage.py gc-media [--dry-run]  # 고아 사진·TTS만 정리(purge도 함께 한다)
     python manage.py schedule    # 하루 한 번 purge를 도는 루프(compose의 scheduler 서비스가 실행한다)
-    docker compose exec backend python manage.py forget-stale-deleted-names [--dry-run]  # 시크릿 교체 뒤 낡은 묘비 정리
+    docker compose exec backend python manage.py forget-stale-deleted-names [--dry-run] [--recompute-flags]  # 시크릿 교체 뒤 낡은 묘비 정리
 """
 from __future__ import annotations
 
@@ -164,29 +164,92 @@ def stale_deleted_name_employers(db) -> list[str]:
     return [eid for eid in ids if load_deleted_names(db, eid).stale]
 
 
-def forget_stale_deleted_names(dry_run: bool) -> None:
-    """시크릿을 바꿔 대조할 수 없게 된 묘비를 지운다(그 사업장의 AI·TTS가 다시 켜진다).
+def _stale_rows_filter(db, employer_id: str):
+    """이 사업장 묘비 중 지금 시크릿과 세대가 다른 행을 고르는 조건(forget이 지울 행).
+
+    - key_gen이 있으면 지금 확인값과 다른 행(키 세대 확인값 행 key_len=0도 key_gen이 자기 값이다).
+    - key_gen이 없는 예전 행(0008 이전, 이미 교체한 사업장)은 지금 시크릿 확인값 행보다 먼저 만든 행만. 지금 확인값
+      행이 없으면(교체 뒤 아무도 지우지 않음) 모두 낡았다. 확인값 행 자체는 key_hmac으로 가린다.
+    """
+    from sqlalchemy import and_, or_
+    from models import DeletedNameKey
+    from privacy import DeletedNames
+
+    current = DeletedNames.keycheck(employer_id)
+    since = db.scalar(select(DeletedNameKey.created_at).where(
+        DeletedNameKey.employer_id == employer_id, DeletedNameKey.key_len == 0,
+        DeletedNameKey.key_hmac == current))
+    legacy = DeletedNameKey.key_gen.is_(None)
+    old_legacy = and_(legacy, DeletedNameKey.key_len == 0, DeletedNameKey.key_hmac != current)
+    if since is None:
+        old_legacy = or_(old_legacy, and_(legacy, DeletedNameKey.key_len != 0))
+    else:
+        old_legacy = or_(old_legacy, and_(legacy, DeletedNameKey.key_len != 0, DeletedNameKey.created_at < since))
+    return and_(DeletedNameKey.employer_id == employer_id,
+                or_(and_(DeletedNameKey.key_gen.is_not(None), DeletedNameKey.key_gen != current), old_legacy))
+
+
+def _recompute_review_flags(db, employer_id: str) -> list[str]:
+    """forget 뒤 남은(지금 세대) 묘비로 이 사업장의 직무·단계·메모 '이름 확인' 플래그를 처음부터 다시 계산한다.
+
+    왜: 묘비가 낡은 동안에는 플래그를 다시 계산하지 않는다(main._refresh_task_review). 그래서 운영자가 문서 절차대로
+    forget 전에 글을 고쳐도 플래그가 켜진 채 남았고, forget 뒤에도 꺼지지 않아 그 직무의 AI가 계속 꺼져 있었다(라운드
+    4-3 rotate2.py minor). 다만 옛 세대 묘비를 지운 뒤에는 고치지 않은 글에 남은 옛 이름을 알아보지 못해, 다시 계산하면
+    그 글의 플래그도 꺼진다. 그래서 운영자가 '플래그 켜진 글을 모두 고쳤다'고 확인했을 때만(--recompute-flags) 돈다.
+    교체 뒤에 지운 근로자 이름이 남은 글은 지금 세대 묘비와 맞아 계속 켜진다.
+    돌려주는 것: 떼어 낸 TTS media id들(커밋 뒤 media.release).
+    """
+    import main
+    from models import Task, Worker
+    from privacy import employer_people, load_deleted_names, Pseudonymizer
+
+    masker = Pseudonymizer(employer_people(db, employer_id), deleted=load_deleted_names(db, employer_id))
+    stale_tts: list[str] = []
+    for task in db.scalars(select(Task).where(Task.employer_id == employer_id)).all():
+        stale_tts.extend(main._refresh_task_review(task, masker))
+    for worker in db.scalars(select(Worker).where(Worker.employer_id == employer_id)).all():
+        worker.note_review_pending = masker.mentions_deleted(worker.note or "")
+    return stale_tts
+
+
+def forget_stale_deleted_names(dry_run: bool, recompute_flags: bool = False) -> None:
+    """시크릿을 바꿔 대조할 수 없게 된(옛 세대) 묘비만 지운다(그 사업장의 AI·TTS가 다시 켜진다).
 
     왜: 묘비는 평문 없이 HMAC만 있어 새 시크릿으로 다시 만들 수 없다. 낡은 묘비가 있는 사업장은 AI·Google TTS가 모두
     꺼진다(fail-closed — privacy.DeletedNames.stale). 운영자가 그 사업장의 '이름 확인 필요' 직무·메모를 사업주와
-    함께 고친 뒤 이 명령으로 낡은 묘비를 지운다. 이름 확인 플래그는 지우지 않는다 — 켜진 직무·단계·메모는 사업주가
-    고칠 때까지 계속 AI·TTS에서 빠진다(main._hold_for_review). docs/security/secrets.md 3절.
+    함께 고친 뒤 이 명령으로 낡은 묘비를 지운다.
+    - 지금 시크릿으로 만든 묘비(교체 뒤에 지운 근로자)와 지금 시크릿 확인값 행은 남긴다. 예전에는 사업장의 묘비를 모두
+      지워, 교체 뒤 지운 근로자 이름이 다시 AI·Google TTS로 나갔다(5차 검증 라운드 4-3 rotate2.py).
+    - 이름 확인 플래그는 기본으로 그대로 둔다(fail-closed): 켜진 글은 사업주가 한 번 더 저장하면 지금 묘비로 다시
+      계산된다. recompute_flags=True(--recompute-flags)면 남은 묘비로 바로 다시 계산한다(_recompute_review_flags) —
+      고친 글은 풀리고 지금 세대 묘비와 맞는 글은 켜진 채 남지만, 고치지 않은 글에 남은 옛 세대 이름은 알아보지 못해
+      그 플래그도 꺼진다. 플래그 켜진 글을 모두 고친 뒤에만 쓴다(docs/security/secrets.md 3절).
     """
-    from sqlalchemy import delete as sa_delete
     from models import DeletedNameKey
+    from sqlalchemy import delete as sa_delete
 
     db_migrate.ensure_schema_ready()
+    released: list[str] = []
     with SessionLocal() as db:
         stale = stale_deleted_name_employers(db)
         for eid in stale:
-            n = len(db.scalars(select(DeletedNameKey.id).where(DeletedNameKey.employer_id == eid)).all())
+            cond = _stale_rows_filter(db, eid)
+            n = len(db.scalars(select(DeletedNameKey.id).where(cond)).all())
             print(f"사업장 {eid}: 낡은 묘비 {n}행 {'지울 대상(dry-run)' if dry_run else '지움'}")
             if not dry_run:
-                db.execute(sa_delete(DeletedNameKey).where(DeletedNameKey.employer_id == eid))
+                db.execute(sa_delete(DeletedNameKey).where(cond))
+                if recompute_flags:
+                    db.flush()
+                    released.extend(_recompute_review_flags(db, eid))
         if not dry_run:
             db.commit()
+            if released:
+                media.release(db, released, unlink_tts=True)
     if not stale:
         print("낡은 묘비가 있는 사업장이 없습니다.")
+    elif not dry_run and not recompute_flags:
+        print("이름 확인 플래그는 그대로 둡니다. 고친 글은 사업주가 한 번 더 저장하면 풀립니다"
+              "(모두 고쳤다면 --recompute-flags로 바로 다시 계산).")
 
 
 def gc_media(dry_run: bool) -> None:
@@ -226,8 +289,10 @@ def main(argv: list[str] | None = None) -> None:
     m.add_argument("--dry-run", action="store_true", help="지우지 않고 개수만 보여 주기")
 
     f = sub.add_parser("forget-stale-deleted-names",
-                       help="JOBCARD_SECRET 교체로 대조할 수 없게 된 삭제 이름 묘비 지우기(이름 확인 플래그는 그대로)")
+                       help="JOBCARD_SECRET 교체로 대조할 수 없게 된 옛 세대 삭제 이름 묘비 지우기")
     f.add_argument("--dry-run", action="store_true", help="지우지 않고 대상만 보여 주기")
+    f.add_argument("--recompute-flags", action="store_true",
+                   help="플래그 켜진 글을 모두 고친 뒤: 남은 묘비로 이름 확인 플래그를 바로 다시 계산")
 
     args = parser.parse_args(argv)
     if args.cmd == "migrate":
@@ -243,7 +308,7 @@ def main(argv: list[str] | None = None) -> None:
         gc_media(args.dry_run)
         return
     if args.cmd == "forget-stale-deleted-names":
-        forget_stale_deleted_names(args.dry_run)
+        forget_stale_deleted_names(args.dry_run, args.recompute_flags)
         return
     pw = _read_password(args.password_stdin)
     if args.cmd == "create-employer":

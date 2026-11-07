@@ -272,7 +272,7 @@ def is_ambiguous_name(name: str) -> bool:
     key = fold(name or "")
     if key in COMMON_WORD_NAMES or 0 < len(key) < MIN_NAME_LEN:
         return True
-    if 0 < len(name_core(name or "")) < MIN_NAME_LEN or single_hangul_parts(name or ""):
+    if 0 < len(name_core(name or "")) < MIN_NAME_LEN or single_hangul_parts(name or "", given_1=False):
         return True  # 예전에 등록된 한 글자 핵심 이름("민(주방)", "민 팀장") — 단독·조사 결합 자리만 가릴 수 있다
     if any(k in COMMON_WORD_NAMES for k in name_part_keys(name or "")):
         return True
@@ -421,12 +421,20 @@ class NameMatcher:
                         end += 1
                     spans.append((idx[m.start()], end, self.keys[m.group(0)], m.group(0)))
         if self.single_keys:
+            # 바로 앞뒤가 다른 이름 자리면 그 경계를 낱말 경계로 본다. 왜: 가린 뒤에는 그 이름이 별칭이 되고, 게이트는
+            # 별칭 자리에서 글을 끊어 본다(leaks의 blank). 원문 "연지동"(이름 '연지', 외자 이름 '이동'의 '동')에서
+            # 가리기는 '동' 앞이 글자라 두었는데, 게이트는 "근로자 A" 뒤의 '동'을 단독 낱말로 보아 막았다(라운드 4-3 —
+            # 가리기와 게이트의 경계가 어긋남). 같은 경계로 보아 가린다(fail-closed).
+            name_starts = {s for s, _, _, _ in spans}
+            name_ends = {e for _, e, _, _ in spans}
             for i, ch in enumerate(clean):
                 key = fold_char(ch)
                 label = self.single_keys.get(key)
                 if label is None:
                     continue
-                if not one_char_name_spot(clean, i):
+                lo = i if i in name_ends else 0
+                hi = i + 1 if i + 1 in name_starts else len(clean)
+                if not one_char_name_spot(clean[lo:hi], i - lo):
                     continue
                 spans.append((i, i + 1, label, key))
         spans.sort()
@@ -715,12 +723,15 @@ def record_deleted_names(db: Session, employer_id: str, names: Iterable[str]) ->
     if check not in have:
         # 묘비 키 세대 확인값(시크릿 교체를 알아보는 데 쓴다 — _KEYCHECK_MATERIAL 참고). 사업장마다 한 행.
         have.add(check)
-        db.add(DeletedNameKey(employer_id=employer_id, key_len=_KEYCHECK_LEN, key_hmac=check, key_prefix=None))
+        db.add(DeletedNameKey(employer_id=employer_id, key_len=_KEYCHECK_LEN, key_hmac=check, key_prefix=None,
+                              key_gen=check))
     for key_len, h, prefix in DeletedNames.rows_for(employer_id, keys):
         if h in have:
             continue
         have.add(h)
-        db.add(DeletedNameKey(employer_id=employer_id, key_len=key_len, key_hmac=h, key_prefix=prefix))
+        # key_gen: 이 행을 만든 시크릿 세대. 시크릿 교체 뒤 forget이 이 세대의 행은 남긴다(manage.py).
+        db.add(DeletedNameKey(employer_id=employer_id, key_len=key_len, key_hmac=h, key_prefix=prefix,
+                              key_gen=check))
     return keys
 
 
@@ -885,12 +896,16 @@ class Pseudonymizer:
         if self.deleted and not self._deleted_pre:
             # 삭제된 이름이 남은 근로자 이름 조각을 품으면("박나라" — 남은 최나라의 '나라') 그 조각이 먼저 별칭이 되어
             # 가린 글에는 삭제된 전체 이름이 없다. 그래서 게이트가 놓치고 '박근로자 A가'가 나갔다(라운드 4-2). 가리기
-            # 전 원문에서 묘비와 대조해, 맞은 자리가 현재 이름 자리를 품고 더 길면 삭제된 이름으로 본다. 현재 이름 자리
-            # 안에 든 자리("김민지" 속 삭제된 '민지')와 걸쳐만 있는 자리("수민지" — 남은 '수민'과 삭제된 '민지')는 현재
-            # 이름으로 가려 보낸다(예전과 같다). 현재 이름과 겹치지 않는 자리는 가린 글에 그대로 남아 게이트가 본다.
+            # 전 원문에서 묘비와 대조해, 맞은 자리가 현재 이름 자리를 품고 더 길면 삭제된 이름으로 본다.
+            # 걸쳐만 있는 자리도 같다: "유진아"(삭제된 최유진의 '유진', 남은 박진아의 '진아')를 남은 사람 이름으로 가리면
+            # 삭제된 이름에 플래그가 안 켜지고, AI 응답의 별칭이 남은 사람 실명('진아에게')으로 되돌려 저장됐다(라운드 4-3
+            # a2_overlap — "서연아"·"수민아"·"지민수 씨"도 같다). 어느 사람 이름인지 글만으로는 알 수 없으므로 막는다
+            # (fail-closed — 요청은 규칙 폴백, mentions_deleted가 needs_review를 켠다). 현재 이름 자리 안에 든 자리
+            # ("김민지" 속 삭제된 '민지')만 현재 이름으로 가려 보낸다. 현재 이름과 겹치지 않는 자리는 가린 글에 그대로
+            # 남아 게이트가 본다.
             cur = [(s, e) for s, e, _ in spans]
             for hs, he in self.deleted.hit_ranges(clean):
-                if any(hs <= s and e <= he and (hs, he) != (s, e) for s, e in cur):
+                if any(hs < e and s < he and not (s <= hs and he <= e) for s, e in cur):
                     self._deleted_pre = True
                     break
         starts = {s for s, _, _ in spans}

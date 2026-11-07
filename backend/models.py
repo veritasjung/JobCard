@@ -277,6 +277,10 @@ class DeletedNameKey(Base):
     # 길이를 대조하게 한다 — 길이 종류마다 모든 부분 문자열을 해시하면 긴 라틴 이름이 많은 사업장에서 수십 초가
     # 걸렸다(라운드 4-1 성능 지적). 이 컬럼이 없던 예전 행(None)은 예전처럼 그 길이 전체를 훑는다.
     key_prefix: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
+    # 이 행을 만든 시크릿의 키 세대 확인값(key_len=0 행의 key_hmac과 같은 값). 왜: 시크릿 교체 뒤 manage.py
+    # forget-stale-deleted-names가 사업장의 묘비를 모두 지워, 교체 뒤 지운 근로자(새 시크릿의 정상 묘비)까지 보호가
+    # 풀렸다(라운드 4-3 rotate2.py). forget은 지금 확인값과 다른 세대의 행만 지운다. 0008 이전 행은 None일 수 있다.
+    key_gen: Mapped[str | None] = mapped_column(String, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
 
