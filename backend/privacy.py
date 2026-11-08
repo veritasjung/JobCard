@@ -42,6 +42,7 @@ from textnorm import (
     oeja_given_parts,
     rn_variant,
     single_hangul_parts,
+    SURNAMES_2,
 )
 
 logger = logging.getLogger("jobcard.privacy")
@@ -78,9 +79,7 @@ _GENERIC_NAMES = {"근로자", "직원", "알바", "worker"}
 MIN_NAME_LEN = 2
 # 두 글자 성(복성). 3음절 이상 성명은 성을 뺀 이름("김민지" → "민지")도 가린다 — 현장에서는 성을 빼고 부르는 일이
 # 많아("민지야", "민지 씨") 등록 성명만 가리면 이름이 그대로 나갔다(검증 지적).
-_COMPOUND_SURNAMES = frozenset({
-    "남궁", "황보", "제갈", "사공", "선우", "서문", "독고", "동방", "을지", "어금", "망절", "강전", "소봉", "장곡",
-})
+_COMPOUND_SURNAMES = SURNAMES_2
 _HANGUL_ONLY_RE = re.compile(r"^[가-힣]+$")
 _CJK_ONLY_RE = re.compile(r"^[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+$")
 # 일반 낱말·수사와 글자가 같은 이름. 가리기는 다른 이름과 똑같이 부분 문자열로 한다. 이 목록은 (1) 사업주 화면
@@ -402,6 +401,44 @@ _OEJA_COMMON_COPULA = frozenset({
     "거인", "애인", "지인", "친일", "반일", "항일", "택일", "국인", "외인", "진인", "범인", "확인", "승인", "부임", "사임",
     "연임", "중임", "초임", "상임", "적임", "퇴임", "구인", "오인",
 })
+# 혼자 쓰이거나 한 글자 조사가 붙어 흔히 쓰이는 낱말 글자(명사·수사·관형형·부사·조사). 외자 이름 글자가 이 표에 '없으면'
+# 좁은 자리 말고도 한 글자 이름의 넓은 자리(단독 낱말, "훈이 컵을"·"훈은"·"휘가"·"뷁도" — one_char_name_spot)에서도
+# 이름으로 본다. 왜: 좁은 자리만 보니 가장 흔한 부름꼴인 '이름 + 주격·보조사'가 등록 중에도 삭제 뒤에도 AI·Google TTS로
+# 나갔다(5차 검증 라운드 5-2 v1_oeja·n6_oeja — 박훈·이준·최휘·박뷁). 흔한 낱말 글자(솔·늘·원·별·한 …)만 좁은 자리로
+# 두어 "솔로 바닥을"·"늘 손을"·"원을 그리며"가 가려지지 않게 한다. 표에 빠진 글자는 더 가리는 쪽으로 틀린다.
+_OEJA_COMMON_CHARS = frozenset(
+    # 라운드 5-1 오탐 사례·흔한 두 글자 이름 끝 글자
+    "솔늘원별한수우도오가세두봄선강빛결비해나라리영샘형양군님씨쌤지정연성상순란빈윤찬균"
+    # 조사·대명사·흔한 한 글자 낱말(textnorm 쪽 _HIGH_COLLISION_1 포함)
+    "이그저너더또제내네은는을를의에와과로만야요고며든단뿐여엔"
+    # 일·물건·몸·때·곳 명사
+    "물불밥국떡빵술꿀잼면쌀콩팥파무배감귤밤낮땅산길집방층줄표돈값일말글책펜판틀끈실천솜털색맛향힘꿈맘복운덕꽃잎풀돌흙"
+    "열점칸홀팀반조관동호차탑창문벽틈턱병캔팩통함망철금쇠못핀링볼공캡탭키폰앱잔솥팬칼체삽손발등목팔혀피땀숨잠죽짐끝"
+    "개장벌대분초시날달년월주번곳쪽앞뒤옆위밑안밖속눈코귀입몸옷컵김박최하미기사자거게재새매채래태보소모노토포부구누투후"
+    "유치티히왜곧막딱쭉꽉쏙툭꾹확싹쓱척탁휙꼭좀다잘못참왕신"
+    # 한 글자 관형형·동사 꼴("큰 상자", "찬 물", "빈 칸"). '준'(준 컵)은 넣지 않는다 — 흔한 외자 이름(이준)이라
+    # 이름을 놓치는 것보다 "어제 준 컵"을 더 가리는 쪽을 택한다.
+    "본간온산쓴든난큰긴센된할갈올볼쓸들될쉴걸낸낼둔둘찰탈살"
+)
+
+
+def oeja_broad(key: str) -> bool:
+    """외자 이름 글자 key를 넓은 자리(one_char_name_spot)에서도 이름으로 볼지 — 흔한 낱말 글자가 아니면 True."""
+    return len(key) == 1 and key not in _OEJA_COMMON_CHARS
+
+
+def oeja_spot(clean: str, i: int, key: str, hi: int | None = None) -> bool:
+    """clean[i](외자 이름 글자 key)가 이름 자리인지: 좁은 자리, 또는 흔한 낱말 글자가 아니면 넓은 자리도.
+
+    hi: 넓은 자리 판정에서 뒤를 어디까지 볼지(다음 이름 자리 — NameMatcher.find_keys와 같은 경계).
+    """
+    if oeja_name_spot(clean, i):
+        return True
+    if not oeja_broad(key):
+        return False
+    return one_char_name_spot(clean[:hi] if hi is not None else clean, i)
+
+
 # 화면 경고: 이름 글자가 위 흔한 말 꼴(호격·지소사)의 첫 글자면, 그 꼴로 부른 이름은 가리지 않으므로 성까지 붙여
 # 부르도록 알린다(is_ambiguous_name).
 _OEJA_WARN_CHARS = frozenset(w[0] for w in _OEJA_COMMON_VOCATIVE | _OEJA_COMMON_I)
@@ -545,8 +582,9 @@ class NameMatcher:
                 hi = i + 1 if i + 1 in name_starts else len(clean)
                 if broad is not None and one_char_name_spot(clean[lo:hi], i - lo):
                     spans.append((i, i + 1, broad, key))
-                elif narrow is not None and oeja_name_spot(clean[lo:], i - lo):
+                elif narrow is not None and oeja_spot(clean[lo:], i - lo, key, hi - lo):
                     # 좁은 자리는 뒤따르는 말끝을 봐야 하므로 다음 이름 자리에서 끊지 않는다("솔이민지가"의 '솔').
+                    # 흔한 낱말 글자가 아닌 이름 글자("훈"·"뷁")는 넓은 자리도 본다(oeja_spot — 라운드 5-2).
                     spans.append((i, i + 1, narrow, key))
         spans.sort()
         merged: list[tuple[int, int, int, str]] = []
@@ -766,7 +804,9 @@ class DeletedNames:
             return False
         if one_char_name_spot(clean, i) and self._digest(key) in self.hashes:
             return True
-        return oeja_name_spot(clean, i) and self._digest(_OEJA_TAG + key) in self.hashes
+        # 외자 이름 글자: 흔한 낱말 글자가 아니면 넓은 자리도 본다(oeja_spot). 대조 시점에 판정하므로 이 규칙 전에 만든
+        # 묘비 행(태그 HMAC)에도 그대로 적용된다(라운드 5-2).
+        return oeja_spot(clean, i, key) and self._digest(_OEJA_TAG + key) in self.hashes
 
     def _digest_uncached(self, sub: str) -> bytes:
         if self._hasher is None:
@@ -877,7 +917,7 @@ def record_deleted_names(db: Session, employer_id: str, names: Iterable[str]) ->
 
 # 접기 갈래(textnorm.fold_variants gate=True)가 원문에 없던 글자를 만들 수 있는 경우: 'rn' → m, leetspeak(5·4·3·7·!·|
 # → s·a·e·t·l). 미리 거르기(keys_may_occur)는 이 글자들을 늘 있는 것으로 본다.
-_VARIANT_MADE_CHARS = frozenset("msaetl")
+_VARIANT_MADE_CHARS = frozenset("msaetlbg")  # b·g: leetspeak 8·9(라운드 5-2)
 
 
 def keys_may_occur(obj: Any, keys: Iterable[str]) -> bool:
@@ -959,6 +999,10 @@ class _AliasInfo:
         return [s for s, _, _ in self.occ]
 
 
+# 삭제된 근로자 이름 자리를 가린 별칭의 label(현재 명단의 label은 0 이상이다). 되돌릴 때는 그 자리의 원문 글자를 쓴다.
+_DELETED_LABEL = -1
+
+
 class Pseudonymizer:
     """요청 하나 안에서 실명 ↔ 별칭을 안정적으로 바꾼다.
 
@@ -994,6 +1038,9 @@ class Pseudonymizer:
         self._name_keys = set(self.matcher.keys) | set(self.matcher.single_keys) | set(self.matcher.oeja_keys)
         # 가리기 전 원문에서 '현재 이름 자리 밖으로 뻗은' 묘비 키를 봤는지(mask 참고). 게이트가 함께 본다.
         self._deleted_pre = False
+        # 묘비와 맞은 자리(현재 이름과 겹치지 않는 곳)를 별칭으로 가릴지. 플래그 계산용 복사본(_fresh)은 가리지 않고
+        # '남아 있는지'만 본다.
+        self._mask_deleted = True
         # 호출한 쪽이 이 요청의 AI 호출을 막아 둔 사유(예: 직무에 '삭제된 이름이 남음' 플래그 — hold 참고).
         self.hold_reason: str | None = None
 
@@ -1063,33 +1110,58 @@ class Pseudonymizer:
             self._info[code] = _AliasInfo(label)
         return code
 
+    def _with_deleted(self, clean: str, spans: list[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
+        """가리기 전 원문(clean)을 묘비와 대조해, 현재 이름과 겹치지 않는 삭제된 이름 자리를 가릴 자리에 더한다.
+
+        - 현재 이름 자리 안에 든 자리("김민지" 속 지운 '민지'): 현재 이름으로 가려지므로 그대로 둔다.
+        - 현재 이름 자리와 걸치거나 그 자리를 품은 자리("유진아" — 지운 최유진의 '유진'과 남은 박진아의 '진아', "박나라" —
+          남은 최나라의 '나라'): 어느 사람 이름인지 글만으로 알 수 없으므로 막는다(_deleted_pre — 라운드 4-2·4-3).
+        - 현재 이름과 겹치지 않는 자리: 별칭(삭제된 이름 전용 label)으로 가린다. 왜: 예전에는 막기만 해서, 지운 근로자
+          이름이 일반 낱말과 같으면(박하나 → "하나씩", 김유리 → "유리컵", Max Kim → "Maximum") 그 낱말이 든 직무 생성이
+          영구히 422가 되고 AI가 꺼졌다(5차 검증 라운드 5-2 q_fp). 현재 근로자 이름처럼 가려 보내고 응답에서는 원문
+          글자 그대로 되돌린다(이름을 풀지 않는다 — 이 요청의 자리 표만 쓴다). 묘비가 낡았으면(시크릿 교체) 가릴 자리를
+          알 수 없으므로 게이트가 그대로 막는다.
+        _mask_deleted가 False(플래그 계산용 복사본)면 가리지 않고, 걸린 자리가 있으면 _deleted_pre만 켠다.
+        """
+        cur = [(s, e) for s, e, _ in spans]
+        extra: list[tuple[int, int]] = []
+        for hs, he in self.deleted.hit_ranges(clean):
+            if any(s <= hs and he <= e for s, e in cur):
+                continue
+            if not self._mask_deleted or any(hs < e and s < he for s, e in cur):
+                self._deleted_pre = True
+                continue
+            extra.append((hs, he))
+        if not extra:
+            return spans
+        extra.sort()
+        merged: list[list[int]] = []
+        for s, e in extra:
+            if merged and s < merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        # 서로 겹친 삭제 자리를 합친 범위가 현재 이름 자리를 품게 되면(두 묘비 자리 사이에 현재 이름) 막는다.
+        out = list(spans)
+        for s, e in merged:
+            if any(s < ce and cs < e for cs, ce in cur):
+                self._deleted_pre = True
+                continue
+            out.append((s, e, _DELETED_LABEL))
+        out.sort()
+        return out
+
     # --- 가리기 ---
     def mask(self, text: str) -> str:
         if not text:
             return text
         clean = clean_text(text)
         spans = self.matcher.find(clean)
+        if self.deleted and not self.deleted.stale:
+            spans = self._with_deleted(clean, spans)
         self._note_written(clean, spans)
         if not spans:
             return clean
-        if self.deleted and not self._deleted_pre:
-            # 삭제된 이름이 남은 근로자 이름 조각을 품으면("박나라" — 남은 최나라의 '나라') 그 조각이 먼저 별칭이 되어
-            # 가린 글에는 삭제된 전체 이름이 없다. 그래서 게이트가 놓치고 '박근로자 A가'가 나갔다(라운드 4-2). 가리기
-            # 전 원문에서 묘비와 대조해, 맞은 자리가 현재 이름 자리를 품고 더 길면 삭제된 이름으로 본다.
-            # 걸쳐만 있는 자리도 같다: "유진아"(삭제된 최유진의 '유진', 남은 박진아의 '진아')를 남은 사람 이름으로 가리면
-            # 삭제된 이름에 플래그가 안 켜지고, AI 응답의 별칭이 남은 사람 실명('진아에게')으로 되돌려 저장됐다(라운드 4-3
-            # a2_overlap — "서연아"·"수민아"·"지민수 씨"도 같다). 어느 사람 이름인지 글만으로는 알 수 없으므로 막는다
-            # (fail-closed — 요청은 규칙 폴백, mentions_deleted가 needs_review를 켠다). 현재 이름 자리 안에 든 자리
-            # ("김민지" 속 삭제된 '민지')만 현재 이름으로 가려 보낸다. 현재 이름과 겹치지 않는 자리는 가린 글에 그대로
-            # 남아 게이트가 본다.
-            # 현재 이름과 겹치지 않는 묘비 자리도 여기서 막는다. 왜: 가린 뒤에는 이웃 이름이 별칭이 되고 게이트가 별칭
-            # 자리에서 글을 끊어 보므로, "솔이민지가"(지운 김솔, 남은 김민지)의 '솔이'가 조각 끝에서 낱말이 끝난 것처럼
-            # 보여 좁은 자리 규칙을 빠져나갈 수 있다(라운드 5-1). 원문 기준으로 걸리면 그대로 막는다(fail-closed).
-            cur = [(s, e) for s, e, _ in spans]
-            for hs, he in self.deleted.hit_ranges(clean):
-                if not any(s <= hs and he <= e for s, e in cur):
-                    self._deleted_pre = True
-                    break
         starts = {s for s, _, _ in spans}
         out: list[str] = []
         placed: list[tuple[str, int, int, int]] = []  # (별칭, 자리 번호, 가린 글에서 별칭 시작, 끝)
@@ -1334,6 +1406,7 @@ class Pseudonymizer:
         p._written = set()
         p._name_keys = self._name_keys
         p._deleted_pre = False
+        p._mask_deleted = False
         p.hold_reason = None
         return p
 

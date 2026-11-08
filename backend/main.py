@@ -324,17 +324,25 @@ def _speech(masker: Pseudonymizer, text: str, employer_id: str, review_pending: 
 
 def _hold_for_review(masker: Pseudonymizer, task: Task, step: "Step | None" = None,
                      all_steps: bool = False) -> Pseudonymizer:
-    """이름 확인 플래그가 켜진 직무·단계의 글이 든 AI 요청을 막는다(묘비 대조와 상관없이 — Pseudonymizer.hold).
+    """이름 확인 플래그가 켜진 직무·단계의 글이 든 AI 요청을, 묘비가 그 이름을 더는 알아보지 못할 때 막는다
+    (Pseudonymizer.hold).
 
-    직무 칸(제목·원문·업종·환경)은 이 직무의 모든 AI 요청 맥락에 들어가므로 직무 플래그가 켜지면 늘 막는다.
-    단계 플래그는 그 단계 글이 들어가는 요청(그 단계의 그림 후보, 모든 단계를 보내는 코칭)만 막는다.
+    직무 칸(제목·원문·업종·환경)은 이 직무의 모든 AI 요청 맥락에 들어가므로 직무 플래그를 늘 본다. 단계 플래그는 그
+    단계 글이 들어가는 요청(그 단계의 그림 후보, 모든 단계를 보내는 코칭)만 본다.
+    - 묘비가 플래그 켜진 글의 삭제된 이름을 지금도 알아보면: 가리기가 그 자리를 별칭으로 바꿔 보내므로 막지 않는다.
+      왜: 예전에는 늘 막아서, 지운 근로자 이름이 일반 낱말과 같으면("유리컵" — 지운 김유리) 그 직무의 AI가 영구히
+      꺼졌다(5차 검증 라운드 5-2 q_fp). 플래그는 사업주 안내로 남는다.
+    - 알아보지 못하면(시크릿 교체로 묘비가 낡았거나 정리됨): 플래그만이 이름이 남았다는 근거라 막는다(라운드 4-2).
     """
-    pending = bool(task.name_review_pending)
+    texts: list = []
+    if task.name_review_pending:
+        texts.append(_task_fields(task))
     if step is not None and step.name_review_pending:
-        pending = True
-    if all_steps and any(s.name_review_pending for s in task.steps):
-        pending = True
-    if pending:
+        texts.append([step.sentence or "", step.symbol_query or ""])
+    if all_steps:
+        texts.extend([s.sentence or "", s.symbol_query or ""] for s in task.steps
+                     if s.name_review_pending and s is not step)
+    if texts and (masker.deleted_stale or not all(masker.mentions_deleted(t) for t in texts)):
         masker.hold("review-pending")
     return masker
 
@@ -1253,9 +1261,10 @@ def add_step(task_id: str, payload: StepCreate, db: Session = Depends(get_db),
     # 검색어·맥락은 AI 하네스(→ 임베딩 API)로 가므로 근로자 실명을 별칭으로 바꿔 보낸다.
     # 문장을 먼저 가린 뒤 검색어를 뽑는다(_terms_from_masked 참고).
     masker = _hold_for_review(employer_pseudonymizer(db, user["sub"]), task)
+    # 새 문장에 삭제된 이름이 남았으면 플래그를 켠다(사업주 안내·Google TTS 차단). AI로는 가리기가 그 자리를 별칭으로
+    # 바꿔 보낸다 — 묘비가 지금 알아본 자리라 가릴 수 있다(라운드 5-2: 예전에는 막아서 일반 낱말이 든 문장의 그림 검색이
+    # 영구히 꺼졌다).
     pending = masker.mentions_deleted(sentence)
-    if pending:
-        masker.hold("review-pending")
     context = masker.mask_obj(_task_context(task, sentence, action_type))
     sym = _pick_symbol(masker, _terms_from_masked(context["sentence"]), context=context)
     next_order = max((s.order_index for s in task.steps), default=0) + 1

@@ -112,7 +112,8 @@ _STRAY_VOWELS = frozenset({0x1173, 0x1175})
 # 가리기와 게이트를 빠져나갔다. 비교 사본에서만 바꾸므로 원문은 그대로 남는다. 진짜 키릴·그리스 이름도 등록 이름과 본문을
 # 같은 규칙으로 접으므로 여전히 서로 맞는다(라틴 낱말과 더 잘 겹칠 뿐이다 — 더 많이 가리는 쪽).
 _CONFUSABLE_GROUPS = {
-    "a": "аАαΑɑᴀᎪꓮⲀⲁ⍺",
+    # ɐ(U+0250 TURNED A): confusables.txt에는 없지만 "ɐnnɐ"가 Anna로 읽혀 쓰였다(라운드 5-2 uni.py). 소문자 a 모양만 넣는다.
+    "a": "аАαΑɑᴀᎪꓮⲀⲁ⍺ɐ",
     "b": "вВьЬβΒʙᏴꓐⲂⲃᏏ",
     "c": "сСϲϹᴄᏟꓚⲤⲥ",
     "d": "ԁᴅᎠꓓ",
@@ -125,7 +126,8 @@ _CONFUSABLE_GROUPS = {
     "l": "ӏӀІіΙιıɩɪʟǀƖᎥꓲꓡᏞⲒⲓᛁاון١۱Ⳑⳑ",  # Ⳑ·ⳑ: COPTIC L-SHAPED HA(UTS #39 → L, 라운드 5-1)
     "m": "мМΜᴍᎷꓟⲘⲙϺ",
     "n": "пηΝɴꓠⲚⲛոռᥒ",
-    "o": "оОοΟσօՕⲞⲟᴏꓳסهဝөӨ",
+    # Ꮎ(U+13BE CHEROKEE LETTER NA)·ߋ(U+07CB NKO LETTER EE): confusables.txt → O/o(라운드 5-2 uni.py — "Ꮎliver"·"Sߋfia")
+    "o": "оОοΟσօՕⲞⲟᴏꓳסهဝөӨᎾߋ",
     "p": "рРρΡϱⲢⲣᴘᏢꓑ",
     "q": "ԛԚգզ",
     "r": "гᴦʀᎡᏒꓣⲅꭇ",
@@ -351,8 +353,10 @@ _I_LIKE = frozenset("lI1|ǀıӏ丨¦│｜")
 # - 5·$ → s("5mith"·"$mith" — 라운드 4-3 a4_variants)
 # - 4·@ → a, 3 → e, 7 → t, ! → i("4nna"·"Ahm3d"·"Smi7h"·"M!nji" — 라운드 5-1). i는 skeleton 규칙으로 l이 된다.
 # - | ¦ │ ｜ → l("Mü|ler" — 라운드 5-1). 기본 사본은 기호로 지워 "muler"가 되어 "müller"와 맞지 않았다.
+# - 8 → b, 9 → g("N9uyễn"·"8ảo"·"O'8rien" — 라운드 5-2 n1_new).
 _LEET = {"5": "s", "$": "s", "＄": "s", "５": "s", "4": "a", "４": "a", "@": "a", "＠": "a", "3": "e", "３": "e",
-         "7": "t", "７": "t", "!": "l", "！": "l", "|": "l", "¦": "l", "│": "l", "｜": "l"}
+         "7": "t", "７": "t", "!": "l", "！": "l", "|": "l", "¦": "l", "│": "l", "｜": "l",
+         "8": "b", "８": "b", "9": "g", "９": "g"}
 _S_LIKE = frozenset(_LEET)  # 옛 이름 호환
 
 
@@ -424,7 +428,12 @@ def _between_drop(c: str, left: str, right: str, src_char: str) -> bool:
             return True
         return not (c.isascii() and c.isalnum() and c != "l" and ord(src_char) not in _SEPARATOR_LIKE)
     if _is_ascii_letter(left) and _is_ascii_letter(right):
+        # 라틴이 아닌 글자(가나·키릴 И 등)도 구분자로 보고 지운다("Jアohn"). 이 때문에 "Mr. Иван"의 И가 사라져(mrbah)
+        # 키릴 이름을 놓쳤는데(5차 검증 라운드 5-2 n3_probe), fold_variants가 '지우지 않은' 갈래를 함께 보아 잡는다.
         return not (c.isascii() and c.isalnum()) and not _is_latin_script(c) and not _is_syllable(c)
+    if left.isalpha() and right.isalpha() and ord(src_char) in _SEPARATOR_LIKE:
+        # 그리스·키릴·한자 글자 사이의 一·丨·ㄧ("Α一λέξης"·"李一明一浩" — 라운드 5-2 n1_new). 목록에 있는 구분자만 지운다.
+        return True
     return False
 
 
@@ -445,7 +454,7 @@ def _drop_between(chars: list[str], starts: list[int], ends: list[int],
     i = 1
     while i < n - 1:
         left = chars[i - 1]
-        if not drop[i - 1] and (_is_syllable(left) or _is_ascii_letter(left)):
+        if not drop[i - 1] and left.isalpha():
             max_run = 2 if _is_syllable(left) else 1  # 라틴 글자 사이는 한 글자만
             matched = False
             for run in range(1, max_run + 1):
@@ -574,7 +583,10 @@ def fold_variants(clean: str, gate: bool = False) -> list[tuple[str, list[int], 
             branches.extend([loose] + ([strict] if strict[0] != loose[0] else []))
         else:
             branches.append((chars, starts, ends))
-    branches = [_drop_between(*b, clean) for b in branches]
+    # 음절·라틴 글자 사이 글자를 지운 갈래와 함께 '지우지 않은' 갈래도 본다. 왜: 지우는 규칙은 구분자를 잡으려는 것인데,
+    # 진짜 이름 글자(한자·가나·키릴)까지 지워 "오늘 王芳이"가 "오늘이"로, "우리 明浩가"가 "우리가"로 접혀 이름이 비교
+    # 사본에서 사라졌다(5차 검증 라운드 5-2 n4_e2e·n5_scripts). 두 갈래 중 어느 쪽에서라도 이름이 나오면 이름으로 본다.
+    branches = [x for b in branches for x in (_drop_between(*b, clean), b)]
     if gate:
         for b in list(branches):
             dropped = _drop_ascii_between(*b)
@@ -738,6 +750,10 @@ SURNAMES_1 = frozenset(
 
 # 이름 끝 글자로 쓰일 일이 거의 없는 한 글자 호칭(뗀다 — "민씨"·"민님"·"민쌤" → "민").
 _HONORIFIC_1 = frozenset({"씨", "님", "쌤"})
+# 두 글자 성(복성). 외자 이름 글자(oeja_given_parts)와 privacy의 성 뺀 이름 키(given_name_keys)가 같은 표를 쓴다.
+SURNAMES_2 = frozenset({
+    "남궁", "황보", "제갈", "사공", "선우", "서문", "독고", "동방", "을지", "어금", "망절", "강전", "소봉", "장곡",
+})
 # 이름 끝 글자일 수도 있는 한 글자 호칭(군·양·형·샘): "민형"·"이양"은 두 글자 이름일 수 있어 떼지 않고 등록도 받지만,
 # 사람들이 "민군"의 "민"만 부를 수 있으므로 앞 글자도 한 글자 키로 둔다(라운드 4-2). 단 앞 글자가 흔한 낱말·조사와
 # 같은 글자면(이·나·한·수 …) 거의 모든 문장에 걸리므로 두지 않는다.
@@ -862,9 +878,16 @@ def oeja_given_parts(name: str) -> list[str]:
     if len(tokens) != 1:
         return []
     t = tokens[0]
+    if _all_hangul(t) and len(t) == 3 and t[:2] in SURNAMES_2 and t[2] not in _GIVEN_1_SKIP:
+        # 복성 + 외자 이름("남궁솔"·"황보뷁"·"선우별"). 예전에는 두 글자 이름만 봐서 "솔아,"·"뷁한테"가 등록 중에도
+        # 삭제 뒤에도 그대로 나갔다(5차 검증 라운드 5-2 v5_bokseong). "선우진"처럼 성 '선' + 이름 '우진'일 수도 있지만
+        # 그 꼴은 성 뺀 이름 키(privacy.given_name_keys)가 따로 가린다 — 이 글자는 더 가리는 쪽이다.
+        return [fold(t[2])]
     if not (_all_hangul(t) and len(t) == 2):
         return []
-    if t[0] in SURNAMES_1 and t[1] not in _GIVEN_1_SKIP and t[1] not in _SOFT_HONORIFIC_1:
+    # 군·양·형·샘으로 끝나도 이름 글자로 둔다("이샘"의 '샘', "박형"의 '형'). 예전에는 호칭으로 보고 빼서 "샘아, 컵을"·
+    # "샘이가"가 그대로 나갔다(5차 검증 라운드 5-2 v1b). 좁은 자리만 보므로 흔한 낱말과 덜 겹친다.
+    if t[0] in SURNAMES_1 and t[1] not in _GIVEN_1_SKIP:
         return [fold(t[1])]
     return []
 
