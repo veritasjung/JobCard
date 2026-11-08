@@ -258,17 +258,47 @@ def demo_credentials(db: Session = Depends(get_db)) -> dict:
     return {"employer": employer_out, "worker": worker_out}
 
 
-def _split_suggestion_out(raw: str | None) -> list[str] | None:
-    """저장된 나누기 초안(JSON 배열)을 목록으로. 깨졌거나 모양이 다르면 None(힌트는 사유로만 띄운다)."""
+def _split_meta(raw: str | None) -> dict:
+    """저장된 나누기 정보(steps.split_suggestion의 JSON)를 읽는다. 깨졌거나 모양이 다른 칸은 버린다.
+
+    {"drafts": [초안 문장…], "gaps": [대상이 빠진 초안 칸 번호…], "source": 자동 분할 전 원문}. 0006 첫 모양
+    (초안 문장 배열)도 drafts로 읽는다.
+    """
     if not raw:
-        return None
+        return {}
     try:
         value = json.loads(raw)
     except ValueError:
-        return None
-    if not isinstance(value, list) or len(value) < 2 or not all(isinstance(v, str) and v.strip() for v in value):
-        return None
-    return value
+        return {}
+    if isinstance(value, list):
+        value = {"drafts": value}
+    if not isinstance(value, dict):
+        return {}
+    out: dict = {}
+    drafts = value.get("drafts")
+    if isinstance(drafts, list) and len(drafts) >= 2 and all(isinstance(v, str) and v.strip() for v in drafts):
+        out["drafts"] = drafts
+        gaps = value.get("gaps")
+        if isinstance(gaps, list) and gaps and all(
+                isinstance(g, int) and not isinstance(g, bool) and 0 <= g < len(drafts) for g in gaps):
+            out["gaps"] = sorted(set(gaps))
+    source = value.get("source")
+    if isinstance(source, str) and source.strip():
+        out["source"] = source
+    return out
+
+
+def _split_meta_json(drafts: list[str] | None = None, gaps: list[int] | None = None,
+                     source: str | None = None) -> str | None:
+    value = {k: v for k, v in (("drafts", drafts), ("gaps", gaps), ("source", source)) if v}
+    return json.dumps(value, ensure_ascii=False) if value else None
+
+
+def _clear_split_hint(step: Step) -> None:
+    """나누기 힌트·AI 분할 표시를 지운다. 원문(source)은 남긴다 — '원래 문장으로 되돌리기'가 같은 원문에서 나온
+    이웃 단계를 찾는 데 쓴다."""
+    step.split_suggestion = _split_meta_json(source=_split_meta(step.split_suggestion).get("source"))
+    step.split_reason = None
 
 
 def _step_to_out(s: Step, *, for_worker: bool = False) -> StepOut:
@@ -276,13 +306,16 @@ def _step_to_out(s: Step, *, for_worker: bool = False) -> StepOut:
     # 레코드가 지워졌으면(GC) None — 그림 없음 / 브라우저 음성합성으로 대신한다.
     symbol_url = media.signed_url(s.symbol_media.id) if s.symbol_media is not None else s.symbol_url
     tts_url = media.signed_url(s.tts_media.id) if s.tts_media is not None else None
+    meta = {} if for_worker else _split_meta(s.split_suggestion)
     return StepOut(
         id=s.id, order=s.order_index, sentence=s.sentence,
         action_type=s.action_type, symbol_url=symbol_url,
         symbol_source=s.symbol_source, needs_fallback=s.needs_fallback,
         tts_audio_url=tts_url,
         # 나누기 제안은 사업주 검토용이다. 근로자 화면 응답에는 싣지 않는다.
-        split_suggestion=None if for_worker else _split_suggestion_out(s.split_suggestion),
+        split_suggestion=None if for_worker else meta.get("drafts"),
+        split_gaps=None if for_worker else meta.get("gaps"),
+        split_source=None if for_worker else meta.get("source"),
         split_reason=None if for_worker else s.split_reason,
     )
 
@@ -908,12 +941,18 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
         )
         suggestion = step.get("split_suggestion")
         reason = step.get("split_reason")
+        drafts = ([masker.unmask(str(t)) for t in suggestion]
+                  if isinstance(suggestion, list) and len(suggestion) >= 2 else None)
+        gaps = step.get("split_gaps")
+        source = step.get("split_source")
         return {
             "sentence": sentence,
             "action_type": action_type,
-            # 나누기 제안도 화면에 그대로 보이므로 별칭을 실명으로 되돌린다.
-            "split_suggestion": ([masker.unmask(str(t)) for t in suggestion]
-                                 if isinstance(suggestion, list) and len(suggestion) >= 2 else None),
+            # 나누기 제안·원문도 화면에 그대로 보이므로 별칭을 실명으로 되돌린다.
+            "split_suggestion": drafts,
+            "split_gaps": ([g for g in gaps if isinstance(g, int)] if drafts and isinstance(gaps, list) else None),
+            "split_source": (masker.unmask(source) if reason == "auto_split" and isinstance(source, str)
+                             and source.strip() else None),
             "split_reason": reason if reason in _SPLIT_REASONS else None,
             "symbol_terms": masker.unmask_obj(symbol_terms),
             "sym": sym,
@@ -958,8 +997,7 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
                 symbol_source=sym.get("source", "fallback"),
                 needs_fallback=sym.get("needs_fallback", True),
                 tts_media_id=_tts_media_id(db, user["sub"], p["tts"]),
-                split_suggestion=(json.dumps(p["split_suggestion"], ensure_ascii=False)
-                                  if p["split_suggestion"] else None),
+                split_suggestion=_split_meta_json(p["split_suggestion"], p["split_gaps"], p["split_source"]),
                 split_reason=p["split_reason"],
             )
         )
@@ -1067,20 +1105,69 @@ def split_step(task_id: str, step_id: str, payload: StepSplit, db: Session = Dep
     step = db.get(Step, step_id)
     if step is None or step.task_id != task_id:
         raise HTTPException(status_code=404, detail="단계를 찾을 수 없습니다.")
-    position = step.order_index
-    action_type = step.action_type or "other"
+    # 동작 종류는 원래 단계 것을 물려주지 않는다 — 나눈 문장마다 동작이 다르고(닦기 → 입기), 그림 검색이 종류가
+    # 다른 그림을 깎는다(local_aac._verb_class_penalty). 단계 추가처럼 'other'(깎지 않음)로 둔다.
     # 네트워크 호출(그림·음성)을 먼저 끝낸다 — SQLite 쓰기 잠금을 오래 쥐지 않게(직무 생성과 같은 이유).
-    prepared = [_prepare_new_step(db, task, user["sub"], sentence, action_type)
+    prepared = [_prepare_new_step(db, task, user["sub"], sentence, "other")
                 for sentence in payload.sentences]
-    others = [s for s in task.steps if s.id != step.id]
-    db.execute(delete(PerformanceLog).where(PerformanceLog.step_id == step_id))
-    media_ids = _step_media_ids([step])
-    db.delete(step)
-    new_steps = [_insert_step(db, task, user["sub"], p, 0) for p in prepared]
+    _, media_ids = _replace_steps(db, task, user["sub"], [step], prepared)
+    db.commit()
+    media.release(db, media_ids)
+    db.refresh(task)
+    return _task_out(task)
+
+
+def _replace_steps(db: Session, task: Task, employer_id: str, old: list[Step],
+                   prepared: list[dict]) -> tuple[list[Step], list[str]]:
+    """연속한 단계들(old)을 새 단계들로 같은 자리에서 바꾸고 순서를 1..N으로 다시 매긴다(커밋은 부르는 쪽).
+    지운 단계의 수행 로그를 정리하고, 놓아줄 사진·음성 레코드 id를 돌려준다(커밋 뒤 media.release)."""
+    position = min(s.order_index for s in old)
+    ids = [s.id for s in old]
+    others = [s for s in task.steps if s.id not in ids]
+    db.execute(delete(PerformanceLog).where(PerformanceLog.step_id.in_(ids)))
+    media_ids = _step_media_ids(old)
+    for s in old:
+        db.delete(s)
+    new_steps = [_insert_step(db, task, employer_id, p, 0) for p in prepared]
     ordered = ([s for s in others if s.order_index < position] + new_steps
                + [s for s in others if s.order_index > position])
     for i, s in enumerate(ordered, start=1):
         s.order_index = i
+    return new_steps, media_ids
+
+
+@app.post("/api/tasks/{task_id}/steps/{step_id}/unsplit", response_model=TaskOut)
+def unsplit_step(task_id: str, step_id: str, db: Session = Depends(get_db),
+                 user: dict = Depends(require_employer)) -> TaskOut:
+    """AI가 자동으로 나눈 단계를 원래 문장 한 단계로 되돌린다.
+
+    같은 원문에서 나온 이웃 단계(저장된 원문이 같은 연속 단계)를 모두 원문 한 단계로 바꾼다. 나눴던 문장들은 그
+    단계의 나누기 제안 초안으로 남겨, 사업주가 고쳐서 다시 나눌 수 있게 한다. 그림·음성은 단계 추가와 같은 방법으로
+    새로 만든다.
+    """
+    task = _owned_task(task_id, user["sub"], db)
+    step = db.get(Step, step_id)
+    if step is None or step.task_id != task_id:
+        raise HTTPException(status_code=404, detail="단계를 찾을 수 없습니다.")
+    source = _split_meta(step.split_suggestion).get("source")
+    if not source:
+        raise HTTPException(status_code=400, detail="AI가 나눈 단계가 아니라 되돌릴 원래 문장이 없습니다.")
+    ordered = sorted(task.steps, key=lambda s: s.order_index)
+    idx = next(i for i, s in enumerate(ordered) if s.id == step.id)
+    lo = hi = idx
+    while lo > 0 and _split_meta(ordered[lo - 1].split_suggestion).get("source") == source:
+        lo -= 1
+    while hi + 1 < len(ordered) and _split_meta(ordered[hi + 1].split_suggestion).get("source") == source:
+        hi += 1
+    run = ordered[lo:hi + 1]
+    if len(run) < 2:
+        raise HTTPException(status_code=409, detail="함께 나뉜 단계가 지워졌거나 옮겨져 되돌릴 수 없습니다.")
+    sentence = source if source.endswith(("요", "다", ".", "!", "?")) else source + "."
+    drafts = [s.sentence for s in run]
+    prepared = [_prepare_new_step(db, task, user["sub"], sentence, "other")]
+    new_steps, media_ids = _replace_steps(db, task, user["sub"], run, prepared)
+    new_steps[0].split_reason = "multi_action"
+    new_steps[0].split_suggestion = _split_meta_json(drafts=drafts)
     db.commit()
     media.release(db, media_ids)
     db.refresh(task)
@@ -1180,13 +1267,11 @@ def update_step(task_id: str, step_id: str, payload: StepUpdate,
             step.symbol_source = payload.symbol_source or "fallback"
         step.needs_fallback = False
     if payload.dismiss_split:
-        step.split_suggestion = None
-        step.split_reason = None
+        _clear_split_hint(step)
     if payload.sentence is not None:
         if payload.sentence != step.sentence:
-            # 제안은 옛 문장을 나눈 것이다. 문장을 고치면 맞지 않으므로 비운다.
-            step.split_suggestion = None
-            step.split_reason = None
+            # 제안은 옛 문장을 나눈 것이다. 문장을 고치면 맞지 않으므로 비운다(AI 분할 표시도 — 사업주가 고친 문장이다).
+            _clear_split_hint(step)
         step.sentence = payload.sentence
         if step.tts_media_id:
             released.append(step.tts_media_id)

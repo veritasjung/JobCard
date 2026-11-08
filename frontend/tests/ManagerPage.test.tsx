@@ -12,6 +12,7 @@ const publish = vi.fn();
 const assign = vi.fn();
 const splitStep = vi.fn();
 const updateStep = vi.fn();
+const unsplitStep = vi.fn();
 // 자동 채택 못 한(needs_fallback=true) 단계는 마운트 시 후보를 조회한다 — 목이 없으면 깨진다.
 const stepSymbolCandidates = vi.fn().mockResolvedValue({ step_id: "s1", reason: "no_candidate", candidates: [] });
 
@@ -27,6 +28,7 @@ vi.mock("../src/api", () => ({
     assign: (id: string, workerIds: string[]) => assign(id, workerIds),
     updateStep: (t: string, s: string, patch: unknown) => updateStep(t, s, patch),
     splitStep: (t: string, s: string, sentences: string[]) => splitStep(t, s, sentences),
+    unsplitStep: (t: string, s: string) => unsplitStep(t, s),
   },
 }));
 
@@ -51,6 +53,7 @@ beforeEach(() => {
   assign.mockReset();
   splitStep.mockReset();
   updateStep.mockReset();
+  unsplitStep.mockReset();
   createTask.mockResolvedValue({ id: "task-1", title: "직무", status: "draft", steps: [baseStep] });
   listWorkers.mockResolvedValue([]);
 });
@@ -390,5 +393,84 @@ describe("ManagerPage 나누기 힌트 (한 단계 = 그림 하나)", () => {
     await typeAndDecompose(user);
     await screen.findByText("사진 올리기");
     expect(screen.queryByTestId("split-hint-1")).not.toBeInTheDocument();
+  });
+
+  it("대상이 빠진 초안 칸에는 무엇을 하는지 적어 달라고 안내하고, 그 칸을 고치면 안내를 지운다", async () => {
+    const user = userEvent.setup();
+    createTask.mockResolvedValue({
+      id: "task-1", title: "직무", status: "draft",
+      steps: [{ ...baseStep, id: "g1", sentence: "영수증을 뽑아서 손님께 드리세요",
+                split_suggestion: ["영수증을 뽑으세요", "손님께 드리세요"], split_gaps: [1],
+                split_reason: "multi_action" }],
+    });
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    await user.click(await screen.findByRole("button", { name: "1단계 나눠 보기" }));
+    const second = screen.getByLabelText("1단계 나눈 문장 2");
+    expect(second).toHaveAccessibleDescription(/무엇을 하는지 적어 주세요/);
+    expect(screen.getByLabelText("1단계 나눈 문장 1")).not.toHaveAccessibleDescription(/무엇을/);
+    await user.clear(second);
+    await user.type(second, "영수증을 손님께 드리세요");
+    expect(screen.queryByText(/무엇을 하는지 적어 주세요/)).not.toBeInTheDocument();
+  });
+
+  it("취소하면 '나눠 보기' 버튼으로 초점이 돌아온다", async () => {
+    const user = userEvent.setup();
+    createTask.mockResolvedValue({ id: "task-1", title: "직무", status: "draft", steps: [multi] });
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    await user.click(await screen.findByRole("button", { name: "1단계 나눠 보기" }));
+    await user.click(screen.getByRole("button", { name: "1단계 나누기 취소" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "1단계 나눠 보기" })).toHaveFocus());
+  });
+});
+
+describe("ManagerPage AI가 나눈 문장 확인", () => {
+  const workers = [{ id: "w1", display_name: "김근로", access_code: "123456" }];
+  const source = "상자를 접어서 분리수거함에 넣으세요";
+  const a1 = { ...baseStep, id: "a1", order: 1, sentence: "상자를 접으세요", needs_fallback: false,
+               split_reason: "auto_split", split_source: source };
+  const a2 = { ...baseStep, id: "a2", order: 2, sentence: "상자를 분리수거함에 넣으세요", needs_fallback: false,
+               split_reason: "auto_split", split_source: source };
+
+  beforeEach(() => {
+    listWorkers.mockResolvedValue(workers);
+    createTask.mockResolvedValue({ id: "task-1", title: "직무", status: "draft", steps: [a1, a2] });
+  });
+
+  it("확인하지 않은 AI 문장이 있으면 보내기가 막히고, 모두 확인하면 풀린다", async () => {
+    const user = userEvent.setup();
+    updateStep.mockImplementation((_t: string, id: string) =>
+      Promise.resolve({ ...(id === "a1" ? a1 : a2), split_reason: null }));
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    await screen.findByRole("checkbox", { name: /김근로/ });
+    expect(screen.getByRole("button", { name: /게시하고 보내기/ })).toBeDisabled();
+    expect(screen.getByText(/AI가 나눈 문장 2개를 확인해야 보낼 수 있어요/)).toBeInTheDocument();
+    expect(screen.getAllByText(`원래 문장: ${source}`)).toHaveLength(2);
+
+    await user.click(screen.getByRole("button", { name: "1단계 AI가 나눈 문장 확인" }));
+    expect(await screen.findByText(/AI가 나눈 문장 1개를 확인해야/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /게시하고 보내기/ })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "2단계 AI가 나눈 문장 확인" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /게시하고 보내기/ })).toBeEnabled());
+    expect(screen.queryByText(/AI가 나눈 문장 .개를 확인해야/)).not.toBeInTheDocument();
+  });
+
+  it("'원래 문장으로 되돌리기'는 unsplitStep으로 원문 한 단계와 나누기 초안을 받는다", async () => {
+    const user = userEvent.setup();
+    unsplitStep.mockResolvedValue({
+      id: "task-1", title: "직무", status: "draft",
+      steps: [{ ...baseStep, id: "r1", order: 1, sentence: source, needs_fallback: false,
+                split_reason: "multi_action", split_suggestion: [a1.sentence, a2.sentence] }],
+    });
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    await user.click(await screen.findByRole("button", { name: "2단계 원래 문장으로 되돌리기" }));
+    await waitFor(() => expect(unsplitStep).toHaveBeenCalledWith("task-1", "a2"));
+    expect(await screen.findByLabelText("1단계 문장")).toHaveValue(source);
+    expect(screen.getByText("이 단계에 동작이 2개 있어요. 나누면 그림이 더 정확해져요.")).toBeInTheDocument();
+    expect(screen.queryByTestId("auto-split-1")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText("1단계 문장")).toHaveFocus());
   });
 });

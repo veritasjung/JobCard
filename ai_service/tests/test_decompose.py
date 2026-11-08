@@ -174,3 +174,20 @@ def test_split_siblings_finds_the_group_of_a_split_step():
     # 제안 초안도 분할기가 만든 문장이다 — 사업주가 그대로 확정하면 같은 채택 기준을 받는다.
     raw2 = "출근하면 카드를 찍고 이름을 쓰세요."
     assert split_siblings(raw2, "이름을 쓰세요.") == ["출근하면 카드를 찍으세요.", "이름을 쓰세요."]
+
+
+def test_auto_split_steps_carry_the_original_sentence():
+    steps = _steps("상자를 접어서 분리수거함에 넣으세요.")
+    assert all(s.split_source == "상자를 접어서 분리수거함에 넣으세요" for s in steps)
+
+
+def test_draft_without_object_is_marked_for_the_employer():
+    steps = _steps("영수증을 뽑아서 손님께 드리세요.")
+    assert len(steps) == 1
+    assert steps[0].split_suggestion == ["영수증을 뽑으세요", "손님께 드리세요"]
+    assert steps[0].split_gaps == [1]
+
+
+def test_question_is_not_split_into_orders():
+    steps = _steps("상자를 접어서 창고에 넣을까요?")
+    assert len(steps) == 1 and steps[0].split_suggestion is None

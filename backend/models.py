@@ -148,10 +148,12 @@ class Step(Base):
                                                         index=True)
     tts_media_id: Mapped[str | None] = mapped_column(ForeignKey("media_files.id"), nullable=True,
                                                      index=True)
-    # (0006) 한 단계에 동작이 둘 이상인데 AI가 자동으로 나누지 않은 경우의 나누기 제안(ai_service/step_split.py).
-    # split_reason이 있으면 검토 화면이 힌트를 띄운다("multi_action" | "negation"). split_suggestion은 초안 문장
-    # 목록(JSON 배열 문자열)이고 없으면 NULL — 사업주가 직접 쓴다. 문장을 고치거나 나누기를 확정·거절하면 비운다.
-    # "auto_split"은 AI가 자동으로 나눈 단계라는 표시다(초안 없음) — 검토 화면이 "확인해 주세요"를 띄운다.
+    # (0006) 한 단계에 동작이 둘 이상인 경우의 나누기 정보(ai_service/step_split.py).
+    # split_reason: "multi_action" | "negation"이면 검토 화면이 나누기 힌트를 띄운다. "auto_split"은 AI가 자동으로
+    # 나눈 단계라는 표시다 — 검토 화면이 "확인해 주세요"를 띄우고 확인 전에는 보내기를 막는다.
+    # split_suggestion: JSON 객체 문자열 {"drafts": 초안 문장 목록, "gaps": 대상이 빠진 초안 칸 번호,
+    # "source": 자동 분할 전 원문}. 0006 첫 모양(초안 문장 배열)도 읽는다(main._split_meta). 문장을 고치거나
+    # 힌트를 확인·거절하면 drafts·gaps와 split_reason을 비우고, source는 '원래 문장으로 되돌리기'용으로 남긴다.
     split_suggestion: Mapped[str | None] = mapped_column(Text, nullable=True)
     split_reason: Mapped[str | None] = mapped_column(String, nullable=True)
 

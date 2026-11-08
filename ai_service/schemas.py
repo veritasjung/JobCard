@@ -37,6 +37,10 @@ class Step(BaseModel):
     # split_reason이 auto_split이면 자동으로 나눈 단계다(초안 없음) — 검토 화면이 확인 표시를 띄운다.
     split_suggestion: list[str] | None = None
     split_reason: SplitReason | None = None
+    # 초안 중 대상이 빠진 칸 번호(0부터, 예: "손님께 드리세요") — 검토 화면이 그 칸에 "무엇을 하는지 적어 주세요"를 띄운다.
+    split_gaps: list[int] | None = None
+    # auto_split 단계의 원문(나누기 전 문장) — 검토 화면의 '원래 문장으로 되돌리기'가 쓴다.
+    split_source: str | None = None
 
 
 class DecomposeContext(BaseModel):

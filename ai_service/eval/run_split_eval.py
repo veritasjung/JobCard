@@ -296,6 +296,16 @@ def evaluate(gold: list[dict], probes: list[dict] | None = None) -> dict:
                         for r in auto if "new_match" in r for s in r["new_match"]
                         if s["outcome"] == "wrong_auto"],
     }
+    # 부분별(held = golden·blind1 — 나뉜 단계 기준값을 고를 때 쓰지 않은 부분이 주 지표, dev는 기준값을 고른 부분)
+    report["matching"]["by_part"] = {
+        name: {
+            "items": sum(1 for r in aligned if _part_of(r["uid"], name)),
+            "auto_split_steps": _tally([s["outcome"] for r in aligned if _part_of(r["uid"], name)
+                                        for s in r["new_match"]]),
+            "unsplit_same_items": _tally([r["unsplit"]["outcome"] for r in aligned if _part_of(r["uid"], name)]),
+        }
+        for name in ("held", "dev")
+    }
     report["items"] = items
     return report
 
@@ -341,7 +351,12 @@ def print_report(report: dict, verbose: bool = False) -> None:
 
     m = report["matching"]
     print(f"\n(4) 그림 매칭{'':<26}{'n':>4} {'정답':>5} {'오답':>5} {'넘김':>5}  {'정밀도':>6}")
-    print(f"  자동 분할(단계 수 맞음) {m['auto_split_items']}문항")
+    for name, label in (("held", "held(주 지표 — 기준값을 고를 때 안 본 부분)"), ("dev", "dev(기준값을 고른 부분)")):
+        part = m["by_part"][name]
+        print(f"  {label} {part['items']}문항")
+        print(f"    {'단계별':<34}{_fmt(part['auto_split_steps'])}")
+        print(f"    {'같은 문항 원문 한 번':<34}{_fmt(part['unsplit_same_items'])}")
+    print(f"  자동 분할(단계 수 맞음) 전체 {m['auto_split_items']}문항")
     print(f"    {'단계별':<34}{_fmt(m['auto_split_steps'])}")
     print(f"    {'같은 문항 원문 한 번':<34}{_fmt(m['unsplit_same_items'])}")
     print("  자동 분할 문항 전체(단계 수 틀린 문항은 합집합 판정)")

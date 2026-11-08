@@ -51,6 +51,10 @@ export interface Step {
   /** 나누기 힌트 사유. multi_action·negation이면 검토 화면이 나누기 힌트를 띄운다(negation은 초안 없이 사업주가
    *  직접 쓴다). auto_split이면 AI가 자동으로 나눈 단계라서 "AI가 나눈 문장 — 확인해 주세요" 표시를 띄운다. */
   split_reason?: SplitReason | null;
+  /** 초안 중 대상이 빠진 칸 번호(0부터, 예: "손님께 드리세요") — 그 칸에 "무엇을 하는지 적어 주세요"를 띄운다. */
+  split_gaps?: number[] | null;
+  /** AI가 자동으로 나눈 단계의 원래 문장 — "원래 문장으로 되돌리기"(unsplitStep)에 쓴다. */
+  split_source?: string | null;
 }
 
 export type SplitReason = "multi_action" | "negation" | "auto_split";
@@ -300,6 +304,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ sentences }),
     }),
+  /** AI가 자동으로 나눈 단계들을 원래 문장 한 단계로 되돌린다(나눴던 문장은 나누기 초안으로 남는다). */
+  unsplitStep: (taskId: string, stepId: string) =>
+    req<Task>(`/api/tasks/${taskId}/steps/${stepId}/unsplit`, { method: "POST" }),
   /** 자동 채택하지 못한 단계에 붙일 AAC 후보를 가져온다(검토 화면 후보 선택용). */
   stepSymbolCandidates: (taskId: string, stepId: string) =>
     req<StepSymbolCandidates>(`/api/tasks/${taskId}/steps/${stepId}/symbol-candidates`),

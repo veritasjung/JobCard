@@ -111,6 +111,10 @@ export default function ManagerPage() {
     !!task && task.status !== "published" && !!s.symbol_url
     && s.symbol_source === "LOCAL_AAC" && !confirmedSteps.has(s.id);
   const unconfirmedCount = task ? task.steps.filter(needsConfirm).length : 0;
+  // AI가 자동으로 나눈 문장 중 아직 확인·수정하지 않은 단계. 틀린 문장은 틀린 그림보다 근로자에게 해롭다 —
+  // 그림과 같이 확인 전에는 보내지 않는다. 문장을 고치거나 "확인했어요"를 누르면 서버가 표시를 지운다.
+  const unconfirmedSplitCount = task && task.status !== "published"
+    ? task.steps.filter((s) => s.split_reason === "auto_split").length : 0;
 
   async function handleDecompose() {
     setBusy(true);
@@ -213,6 +217,27 @@ export default function ManagerPage() {
       });
     } catch (e) {
       setError(e instanceof Error ? e.message : "단계 나누기에 실패했습니다.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // AI가 나눈 단계들을 원래 문장 한 단계로 되돌린다. 나눴던 문장은 나누기 초안으로 남는다.
+  async function handleUnsplit(stepId: string) {
+    if (!task) return;
+    setBusy(true);
+    setError(null);
+    const at = task.steps.find((s) => s.id === stepId);
+    // 되돌린 단계는 함께 나뉜 단계들 중 첫 단계 자리에 들어간다.
+    const order = at?.split_source
+      ? Math.min(...task.steps.filter((s) => s.split_source === at.split_source).map((s) => s.order))
+      : at?.order ?? null;
+    try {
+      const next = await api.unsplitStep(task.id, stepId);
+      focusOrder.current = order;
+      setTask(next);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "원래 문장으로 되돌리지 못했습니다.");
     } finally {
       setBusy(false);
     }
@@ -366,6 +391,10 @@ export default function ManagerPage() {
 
   async function handlePublishAndAssign() {
     if (!task) return;
+    if (unconfirmedSplitCount > 0) {
+      flashAssignFeedback(false, `AI가 나눈 문장 ${unconfirmedSplitCount}개를 먼저 확인해 주세요.`);
+      return;
+    }
     if (unconfirmedCount > 0) {
       flashAssignFeedback(false, `자동으로 고른 그림 ${unconfirmedCount}장이 문장과 맞는지 먼저 확인해 주세요.`);
       return;
@@ -675,7 +704,8 @@ export default function ManagerPage() {
 
                   {/* AI가 자동으로 나눈 단계 — 기계가 고쳐 쓴 문장이라 확인을 부탁한다. 게시한 뒤에는 띄우지 않는다. */}
                   {s.split_reason === "auto_split" && task.status !== "published" && (
-                    <AutoSplitNote step={s} busy={busy} onConfirm={() => handleDismissSplit(s.id)} />
+                    <AutoSplitNote step={s} busy={busy} onConfirm={() => handleDismissSplit(s.id)}
+                                   onUndo={() => handleUnsplit(s.id)} />
                   )}
 
                   {/* 한 단계에 동작이 둘 이상 — 나누기 제안(확정해야만 바뀐다). 게시한 뒤에는 띄우지 않는다. */}
@@ -819,13 +849,18 @@ export default function ManagerPage() {
                 </div>
                 <button
                   onClick={handlePublishAndAssign}
-                  disabled={busy || selectedWorkerIds.size === 0 || unconfirmedCount > 0}
+                  disabled={busy || selectedWorkerIds.size === 0 || unconfirmedCount > 0 || unconfirmedSplitCount > 0}
                   className="mt-2 rounded-lg bg-green-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
                 >
                   {busy ? "처리 중…" : selectedWorkerIds.size > 1
                     ? `게시하고 ${selectedWorkerIds.size}명에게 보내기`
                     : "게시하고 보내기"}
                 </button>
+                {unconfirmedSplitCount > 0 && (
+                  <p className="mt-2 text-sm font-semibold text-violet-800">
+                    AI가 나눈 문장 {unconfirmedSplitCount}개를 확인해야 보낼 수 있어요. 문장이 맞으면 '확인했어요'를, 틀리면 고치거나 원래 문장으로 되돌려 주세요.
+                  </p>
+                )}
                 {unconfirmedCount > 0 && (
                   <p className="mt-2 text-sm font-semibold text-amber-700">
                     자동으로 고른 그림 {unconfirmedCount}장을 확인해야 보낼 수 있어요. 틀린 그림은 후보에서 다시 고르거나 사진을 올려 주세요.

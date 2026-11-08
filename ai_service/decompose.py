@@ -133,8 +133,21 @@ def _split_steps(text: str) -> list[str]:
 
 
 def plan_steps(text: str) -> list[step_split.SplitOutcome]:
-    """원문 → 조각마다 자동 분할·제안·그대로 판정(평가 도구도 이 함수를 쓴다)."""
-    return [step_split.split_clause(chunk) for chunk in _split_steps(text)]
+    """원문 → 조각마다 자동 분할·제안·그대로 판정(평가 도구도 이 함수를 쓴다).
+
+    _split_steps는 문장부호를 떼므로, 원문에서 조각 바로 뒤에 물음표가 있었는지 따로 알려 준다 — 물음
+    ("상자를 접어서 넣을까요?")을 지시로 바꿔 나누지 않게.
+    """
+    plans = []
+    cursor = 0
+    for chunk in _split_steps(text):
+        idx = text.find(chunk, cursor)
+        question = False
+        if idx >= 0:
+            cursor = idx + len(chunk)
+            question = text[cursor:cursor + 3].lstrip().startswith(("?", "？"))
+        plans.append(step_split.split_clause(chunk, question=question))
+    return plans
 
 
 @lru_cache(maxsize=256)
@@ -173,16 +186,20 @@ def _plain(sentence: str) -> str:
     return sentence[:-1] if sentence.endswith("요.") else sentence
 
 
-def _rule_steps(text: str) -> list[tuple[str, list[str] | None, str | None]]:
-    """(단계 문장, 나누기 제안 초안, 제안 사유) 목록."""
-    out: list[tuple[str, list[str] | None, str | None]] = []
+_Planned = tuple[str, list[str] | None, str | None, list[int] | None, str | None]
+
+
+def _rule_steps(text: str) -> list[_Planned]:
+    """(단계 문장, 나누기 제안 초안, 제안 사유, 초안 중 대상이 빠진 칸, 자동 분할 원문) 목록."""
+    out: list[_Planned] = []
     for plan in plan_steps(text):
         if plan.auto:
-            # 기계가 고쳐 쓴 문장이라 검토 화면이 "AI가 나눈 문장 — 확인해 주세요"를 띄우게 표시한다.
-            out.extend((_plain(piece), None, "auto_split") for piece in plan.steps)
+            # 기계가 고쳐 쓴 문장이라 검토 화면이 "AI가 나눈 문장 — 확인해 주세요"를 띄우고, 확인 전에는 보내기를
+            # 막는다. 원문을 함께 실어 사업주가 '원래 문장으로 되돌리기'를 할 수 있게 한다.
+            out.extend((_plain(piece), None, "auto_split", None, plan.source) for piece in plan.steps)
         else:
             draft = [_plain(p) for p in plan.suggestion] if plan.suggestion else None
-            out.append((plan.steps[0], draft, plan.reason))
+            out.append((plan.steps[0], draft, plan.reason, plan.suggestion_gaps if draft else None, None))
     return out
 
 
@@ -190,10 +207,10 @@ def _rule_decompose(raw_input: str, context: dict) -> DecomposeResult:
     """규칙 기반 분해(LLM 미사용/실패 시 폴백)."""
     text = raw_input.strip()
     planned = _rule_steps(text)
-    chunks = [chunk for chunk, _, _ in planned]
+    chunks = [p[0] for p in planned]
 
     steps: list[Step] = []
-    for i, (chunk, draft, reason) in enumerate(planned, start=1):
+    for i, (chunk, draft, reason, gaps, source) in enumerate(planned, start=1):
         sentence = chunk if chunk.endswith(("요", "다", ".", "!", "?")) else chunk + "."
         steps.append(Step(
             order=i,
@@ -203,6 +220,8 @@ def _rule_decompose(raw_input: str, context: dict) -> DecomposeResult:
             safety_flags=[],
             split_suggestion=draft,
             split_reason=reason,
+            split_gaps=gaps,
+            split_source=source,
         ))
 
     title = (chunks[0][:20] if chunks else "직무")
@@ -234,13 +253,14 @@ def _build_from_llm(raw: dict) -> DecomposeResult:
         flags = [str(f).strip() for f in (s.get("safety_flags") or []) if str(f).strip()]
         keywords = [Keyword(term=t, pos="noun") for t in symbol_query] or _extract_keywords(sentence)
         # LLM 단계는 자동으로 나누지 않는다. 동작이 둘 이상 남았으면 규칙 경로와 같은 제안만 붙인다.
-        plan = step_split.split_clause(sentence)
+        plan = step_split.split_clause(sentence, question=sentence.rstrip().endswith(("?", "？")))
         steps.append(Step(
             order=i, sentence=sentence, keywords=keywords,
             symbol_query=symbol_query, action_type=action, safety_flags=flags,
             split_suggestion=([_plain(p) for p in (plan.steps if plan.auto else plan.suggestion)]
                               if (plan.auto or plan.suggestion) else None),
             split_reason="multi_action" if plan.auto else plan.reason,
+            split_gaps=None if plan.auto else plan.suggestion_gaps,
         ))
 
     if not steps:

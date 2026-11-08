@@ -18,6 +18,7 @@ const CORS = {
 };
 
 type MockStep = Record<string, unknown> & { id: string; order: number; sentence: string };
+const SOURCE = "상자를 접어서 분리수거함에 넣으세요";
 
 function step(id: string, order: number, sentence: string, extra: Record<string, unknown> = {}): MockStep {
   return {
@@ -34,8 +35,8 @@ async function mockBackend(page: Page) {
     task: {
       id: "task-1", title: "택배 상자 정리", status: "draft",
       steps: [
-        step("a1", 1, "상자를 접으세요", { split_reason: "auto_split" }),
-        step("a2", 2, "상자를 분리수거함에 넣으세요", { split_reason: "auto_split" }),
+        step("a1", 1, "상자를 접으세요", { split_reason: "auto_split", split_source: SOURCE }),
+        step("a2", 2, "상자를 분리수거함에 넣으세요", { split_reason: "auto_split", split_source: SOURCE }),
         step("m1", 3, "송장을 붙이고 바코드를 찍어 주세요", {
           split_reason: "multi_action", split_suggestion: ["송장을 붙이세요", "바코드를 찍어 주세요"],
         }),
@@ -69,6 +70,17 @@ async function mockBackend(page: Page) {
       state.task = { ...state.task, steps: steps.map((s, i) => ({ ...s, order: i + 1 })) };
       return json(state.task);
     }
+    const unsplit = url.pathname.match(/^\/api\/tasks\/task-1\/steps\/([^/]+)\/unsplit$/);
+    if (unsplit && method === "POST") {
+      const run = state.task.steps.filter((s) => s.split_source === SOURCE);
+      const at = state.task.steps.indexOf(run[0]);
+      const merged = step("r1", 0, SOURCE, {
+        split_reason: "multi_action", split_suggestion: run.map((s) => s.sentence),
+      });
+      const steps = [...state.task.steps.slice(0, at), merged, ...state.task.steps.slice(at + run.length)];
+      state.task = { ...state.task, steps: steps.map((s, i) => ({ ...s, order: i + 1 })) };
+      return json(state.task);
+    }
     const patch = url.pathname.match(/^\/api\/tasks\/task-1\/steps\/([^/]+)$/);
     if (patch && method === "PATCH") {
       const body = req.postDataJSON() as { dismiss_split?: boolean };
@@ -97,6 +109,20 @@ async function mockBackend(page: Page) {
   return state;
 }
 
+// 보이는 버튼마다 누름 영역이 24×24px 이상인지 본다(WCAG 2.5.8 Target Size Minimum).
+async function expectTargetSize(page: Page, selector: string) {
+  const boxes = await page.locator(selector).evaluateAll((els) =>
+    els.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { name: el.getAttribute("aria-label") ?? el.textContent, w: r.width, h: r.height };
+    }));
+  expect(boxes.length).toBeGreaterThan(0);
+  for (const b of boxes) {
+    expect(b.h, `${b.name} 높이`).toBeGreaterThanOrEqual(24);
+    expect(b.w, `${b.name} 너비`).toBeGreaterThanOrEqual(24);
+  }
+}
+
 async function loginAs(page: Page, role: "employer" | "worker") {
   await page.evaluate((r) => {
     localStorage.setItem("jobcard_token", `e2e-${r}-token`);
@@ -118,6 +144,11 @@ test("검토 화면: 자동 분할 표시 → 나누기 확정 → 게시 → �
   await expect(page.getByTestId("auto-split-1")).toBeVisible();
   await expect(page.getByTestId("auto-split-2")).toBeVisible();
   await expect(page.getByText("이 단계에 동작이 2개 있어요. 나누면 그림이 더 정확해져요.")).toBeVisible();
+  // 힌트·표시 버튼은 누름 영역 최소 24px(WCAG 2.5.8) 이상이다
+  await expectTargetSize(page, '[data-testid="auto-split-1"] button, [data-testid="split-hint-3"] button');
+  // AI가 나눈 문장을 확인하기 전에는 보낼 수 없다
+  await expect(page.getByRole("button", { name: /게시하고/ })).toBeDisabled();
+  await expect(page.getByText(/AI가 나눈 문장 2개를 확인해야 보낼 수 있어요/)).toBeVisible();
 
   // 2) 나눠 보기 → 첫 칸으로 초점, 초안을 고쳐 확정
   await page.getByRole("button", { name: "3단계 나눠 보기" }).click();
@@ -125,6 +156,7 @@ test("검토 화면: 자동 분할 표시 → 나누기 확정 → 게시 → �
   await expect(first).toBeFocused();
   const hint = await new AxeBuilder({ page }).include('[data-testid="split-hint-3"]').analyze();
   expect(hint.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
+  await expectTargetSize(page, '[data-testid="split-hint-3"] button');
   await first.fill("송장을 상자 위에 붙이세요");
   await page.getByRole("button", { name: "3단계 이렇게 나누기" }).click();
 
@@ -142,7 +174,10 @@ test("검토 화면: 자동 분할 표시 → 나누기 확정 → 게시 → �
   await expect(page.getByTestId("auto-split-1")).toHaveCount(0);
   await expect(page.getByLabel("1단계 문장")).toBeFocused();
 
-  // 5) 게시하고 보내기 → 게시 뒤에는 표시·힌트를 띄우지 않는다
+  // 5) 남은 AI 문장도 확인해야 보내기가 풀린다 → 게시하고 보내기 → 게시 뒤에는 표시·힌트를 띄우지 않는다
+  await expect(page.getByRole("button", { name: /게시하고/ })).toBeDisabled();
+  await page.getByRole("button", { name: "2단계 AI가 나눈 문장 확인" }).click();
+  await expect(page.getByRole("button", { name: /게시하고/ })).toBeEnabled();
   await page.getByRole("button", { name: /게시하고/ }).click();
   await expect(page.getByText(/님에게 보냈습니다/).first()).toBeVisible();
   await expect(page.getByTestId("auto-split-2")).toHaveCount(0);
@@ -152,4 +187,27 @@ test("검토 화면: 자동 분할 표시 → 나누기 확정 → 게시 → �
   await page.goto("/worker");
   await expect(page.getByText("상자를 접으세요")).toBeVisible();
   await expect(page.getByText(/동작이 .*있어요|AI가 나눈 문장/)).toHaveCount(0);
+});
+
+test("검토 화면: AI가 나눈 단계를 원래 문장으로 되돌리면 한 단계와 나누기 초안이 남는다", async ({ page }) => {
+  await mockBackend(page);
+  await page.goto("/");
+  await loginAs(page, "employer");
+  await page.goto("/manager");
+  await page.getByRole("textbox").first().fill("상자를 접어서 분리수거함에 넣으세요. 송장을 붙이고 바코드를 찍어 주세요.");
+  await page.getByRole("button", { name: "단계로 나누기" }).click();
+
+  await expect(page.getByTestId("auto-split-2")).toContainText(`원래 문장: ${SOURCE}`);
+  await page.getByRole("button", { name: "2단계 원래 문장으로 되돌리기" }).click();
+  await expect(page.getByLabel("1단계 문장")).toHaveValue(SOURCE);
+  await expect(page.getByLabel("1단계 문장")).toBeFocused();
+  await expect(page.getByTestId("auto-split-1")).toHaveCount(0);
+  await expect(page.getByTestId("split-hint-1")).toBeVisible();
+  // 나눴던 문장이 초안으로 남아 다시 나눌 수 있다
+  await page.getByRole("button", { name: "1단계 나눠 보기" }).click();
+  await expect(page.getByLabel("1단계 나눈 문장 1")).toHaveValue("상자를 접으세요");
+  await expect(page.getByLabel("1단계 나눈 문장 2")).toHaveValue("상자를 분리수거함에 넣으세요");
+  // 취소하면 '나눠 보기'로 초점이 돌아온다
+  await page.getByRole("button", { name: "1단계 나누기 취소" }).click();
+  await expect(page.getByRole("button", { name: "1단계 나눠 보기" })).toBeFocused();
 });

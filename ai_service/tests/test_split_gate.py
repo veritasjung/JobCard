@@ -75,11 +75,12 @@ def test_verb_free_score_can_be_set_for_evaluation(fake, monkeypatch):
     assert _run(STEP2)["reason"] == "accepted"       # 0.40 이상이면 둔다
 
 
-def test_same_picture_goes_to_the_better_matching_step(fake):
+def test_same_picture_on_two_steps_is_handed_off_on_both(fake):
+    """5차: 두 단계가 같은 그림을 고르면 대개 두 동작을 함께 그린 그림이다 — 점수가 높은 쪽에도 남기지 않는다."""
     table, _ = fake
     table[STEP1], table[STEP2] = _decision("A", 0.45), _decision("A", 0.40)
-    assert _run(STEP1)["reason"] == "accepted"
-    weaker = _run(STEP2)
+    stronger, weaker = _run(STEP1), _run(STEP2)
+    assert stronger["reason"] == "sibling_picture" and stronger["match"] is None
     assert weaker["reason"] == "sibling_picture" and weaker["match"] is None
     assert weaker["candidates"]  # 후보는 그대로 넘겨 사람이 고른다
 

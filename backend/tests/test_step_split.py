@@ -179,3 +179,96 @@ def test_split_flow_end_to_end(client, employer_token, worker_token, monkeypatch
     card = next(c for c in today if c["task_id"] == task["id"])
     assert [s["sentence"] for s in card["steps"]] == [s["sentence"] for s in steps]
     assert all(s.get("split_reason") is None and s.get("split_suggestion") is None for s in card["steps"])
+
+
+# ---- 5차: 대상이 빠진 초안 칸, AI가 나눈 단계의 원문과 되돌리기, 나눈 단계의 동작 종류 ---------------------
+
+def _fake_decompose_auto(raw_input: str, context=None) -> dict:
+    source = "상자를 접어서 분리수거함에 넣으세요"
+    return {
+        "task_title": "정리",
+        "steps": [
+            {"order": 1, "sentence": "바닥을 닦으세요", "action_type": "clean",
+             "keywords": [{"term": "바닥", "pos": "noun"}]},
+            {"order": 2, "sentence": "상자를 접으세요", "action_type": "move",
+             "keywords": [{"term": "상자", "pos": "noun"}],
+             "split_reason": "auto_split", "split_source": source},
+            {"order": 3, "sentence": "상자를 분리수거함에 넣으세요", "action_type": "move",
+             "keywords": [{"term": "상자", "pos": "noun"}],
+             "split_reason": "auto_split", "split_source": source},
+            {"order": 4, "sentence": "영수증을 뽑아서 손님께 드리세요", "action_type": "other",
+             "keywords": [{"term": "영수증", "pos": "noun"}],
+             "split_suggestion": ["영수증을 뽑으세요", "손님께 드리세요"], "split_gaps": [1, 7],
+             "split_reason": "multi_action"},
+        ],
+    }
+
+
+@pytest.fixture()
+def auto_task(client, employer_token, monkeypatch):
+    monkeypatch.setattr(ai_client, "decompose", _fake_decompose_auto)
+    r = client.post("/api/tasks", json={"raw_input": "바닥을 닦으세요. 상자를 접어서 …"},
+                    headers=auth(employer_token))
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_gaps_and_source_reach_the_employer(auto_task):
+    steps = auto_task["steps"]
+    assert steps[1]["split_source"] == steps[2]["split_source"] == "상자를 접어서 분리수거함에 넣으세요"
+    assert steps[1]["split_suggestion"] is None
+    assert steps[3]["split_gaps"] is None  # 범위 밖 번호(7)가 섞인 목록은 통째로 버린다
+    assert steps[0]["split_source"] is None
+
+
+def test_valid_gaps_are_returned():
+    assert main._split_meta('{"drafts": ["가요", "나요"], "gaps": [1]}') == {"drafts": ["가요", "나요"], "gaps": [1]}
+    # 0006 첫 모양(초안 배열)도 읽는다
+    assert main._split_meta('["가요", "나요"]') == {"drafts": ["가요", "나요"]}
+    assert main._split_meta("깨진") == {}
+
+
+def test_unsplit_restores_the_original_sentence_as_one_step(client, employer_token, auto_task):
+    tid, sid = auto_task["id"], auto_task["steps"][2]["id"]
+    # 한 단계를 확인해도(표시만 지움) 원문은 남아 되돌릴 수 있다
+    r = client.patch(f"/api/tasks/{tid}/steps/{auto_task['steps'][1]['id']}", json={"dismiss_split": True},
+                     headers=auth(employer_token))
+    assert r.status_code == 200 and r.json()["split_reason"] is None
+    r = client.post(f"/api/tasks/{tid}/steps/{sid}/unsplit", headers=auth(employer_token))
+    assert r.status_code == 200, r.text
+    steps = r.json()["steps"]
+    assert [s["sentence"] for s in steps] == ["바닥을 닦으세요", "상자를 접어서 분리수거함에 넣으세요",
+                                             "영수증을 뽑아서 손님께 드리세요"]
+    assert [s["order"] for s in steps] == [1, 2, 3]
+    # 나눴던 문장은 나누기 제안 초안으로 남는다 — 고쳐서 다시 나눌 수 있게
+    assert steps[1]["split_reason"] == "multi_action"
+    assert steps[1]["split_suggestion"] == ["상자를 접으세요", "상자를 분리수거함에 넣으세요"]
+    assert steps[1]["split_source"] is None
+
+
+def test_unsplit_needs_an_ai_split_step_with_its_sibling(client, employer_token, auto_task):
+    tid = auto_task["id"]
+    url = f"/api/tasks/{tid}/steps/{auto_task['steps'][0]['id']}/unsplit"
+    assert client.post(url, headers=auth(employer_token)).status_code == 400
+    assert client.delete(f"/api/tasks/{tid}/steps/{auto_task['steps'][1]['id']}",
+                         headers=auth(employer_token)).status_code == 200
+    url = f"/api/tasks/{tid}/steps/{auto_task['steps'][2]['id']}/unsplit"
+    assert client.post(url, headers=auth(employer_token)).status_code == 409
+
+
+def test_split_steps_do_not_inherit_the_action_type(client, employer_token, task):
+    """나눈 문장마다 동작이 다르다 — 원래 단계의 동작 종류를 물려주면 그림 검색이 맞는 그림을 깎는다."""
+    target = task["steps"][2]   # action_type clean
+    r = client.post(f"/api/tasks/{task['id']}/steps/{target['id']}/split",
+                    json={"sentences": ["장갑을 끼세요", "칼을 닦으세요"]}, headers=auth(employer_token))
+    assert r.status_code == 200, r.text
+    assert [s["action_type"] for s in r.json()["steps"][2:4]] == ["other", "other"]
+
+
+def test_worker_responses_do_not_carry_split_source(client, employer_token, worker_token, auto_task):
+    tid = auto_task["id"]
+    assert client.post(f"/api/tasks/{tid}/publish", headers=auth(employer_token)).status_code == 200
+    assert client.post(f"/api/tasks/{tid}/assignments", headers=auth(employer_token)).status_code == 200
+    card = next(c for c in client.get("/api/worker/me/today", headers=auth(worker_token)).json()
+                if c["task_id"] == tid)
+    assert all(s.get("split_source") is None and s.get("split_gaps") is None for s in card["steps"])

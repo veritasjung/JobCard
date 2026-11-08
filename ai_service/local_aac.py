@@ -1427,14 +1427,15 @@ def _decide_step(keywords: list[str], ctx: dict, limit: int = 5) -> dict:
 #   2) 단계는 동작 하나다 — 그림의 동사가 단계의 중심 동사(동의 동사 포함)와 다르면 넘긴다("엘리베이터를 타요" →
 #      '엘리베이터 버튼을 누른다'). AAC_SPLIT_VERB_FREE_SCORE 이상이면 예외로 두는데, 기본값 9.0은 점수 범위 밖이라
 #      예외가 없다는 뜻이다.
-#   3) 같은 문장에서 나온 다른 단계가 같은 그림을 더 높은 점수로 골랐으면 넘긴다. 그림 하나는 동작
-#      하나에 붙는다 — 같은 그림이 두 단계에 붙으면 근로자가 두 단계를 구분할 수 없다. 점수가 같으면
-#      어느 단계 그림인지 근거가 없으므로 둘 다 넘긴다.
+#   3) 같은 문장에서 나온 다른 단계도 같은 그림을 (1)·2)를 통과해) 골랐으면 두 단계 모두 넘긴다. 그림 하나는
+#      동작 하나에 붙는다 — 같은 그림이 두 단계에 붙으면 근로자가 두 단계를 구분할 수 없다. 두 단계가 같은 그림을
+#      고르는 것은 대개 두 동작을 함께 그린 그림이라서("볼펜을 10개씩 봉투에 담는다"가 '세세요'와 '담으세요'에 모두
+#      붙음) 점수가 더 높은 쪽 그림이라는 근거도 없다(5차: 예전에는 점수가 높은 쪽에 남겼다).
 # 분할기가 만든 단계인지는 맥락의 raw_input(원문)을 다시 나눠 확인한다(decompose.split_siblings) — 백엔드는
 # 직무 생성·후보 조회·단계 추가 때 이미 raw_input을 보낸다. 값은 eval/run_split_eval.py --sweep이 dev 부분에서
-# 미리 정한 규칙으로 골랐다(4차, 자동 분할 29문항: T0.23·H9.0 — dev 오답 2→1, held는 T0.30보다 정답 7→10에 오답 같음.
-# 근거가 오답 1건 차이라 얇다 — eval/README.md "단계 나누기 4차"). 임베딩 점수는 척도가 달라 1)·2)의 점수 기준은 임베딩 없는 판정에만 쓰고, 임베딩 판정에는 동사 일치
-# (예외 없이)와 3)만 건다 — 임베딩 경로는 재지 않았다.
+# 미리 정한 규칙으로 골랐다(5차, 자동 분할 25문항: T0.23·H9.0 — dev 오답 2→1. 근거가 dev 오답 1건 차이라 얇고,
+# 봉인 시험지 확인 전이다 — eval/README.md "단계 나누기 5차"). 임베딩 점수는 척도가 달라 1)·2)의 점수 기준은
+# 임베딩 없는 판정에만 쓰고, 임베딩 판정에는 동사 일치(예외 없이)와 3)만 건다 — 임베딩 경로는 재지 않았다.
 _SPLIT_REASON_VERB = "verb_mismatch"
 _SPLIT_REASON_SIBLING = "sibling_picture"
 SPLIT_MATCH_THRESHOLD = 0.23
@@ -1493,23 +1494,16 @@ def _split_step_gate(decision: dict, sentence: str, siblings: list[str], ctx: di
     if reason is None and _env_on("AAC_SPLIT_SIBLING_CHECK"):
         match = decision["match"]
         own_key = _step_key(sentence)
-        own_ref = match["score"]
-        rivals = []
-        # 같은 묶음의 단계들을 같은 방식(문장만 질의)으로 판정해 같은 그림을 누가 가져가는지 본다.
-        # 자기 단계도 같은 방식으로 다시 재서 점수를 견준다(검색어가 붙은 질의와 척도를 맞춘다).
+        # 같은 묶음의 다른 단계들을 같은 방식(문장만 질의)으로 판정해 같은 그림을 고르는지 본다.
         for other in siblings:
+            if _step_key(other) == own_key:
+                continue
             sub = _decide_step([], {**ctx, "sentence": other})
             if sub["match"] is None or _gate_reason(sub, other) is not None:
                 continue
-            same = sub["match"]["asset_id"] == match["asset_id"] or _same_picture(sub["match"], match)
-            if _step_key(other) == own_key:
-                if same:
-                    own_ref = sub["match"]["score"]
-                continue
-            if same:
-                rivals.append(sub["match"]["score"])
-        if any(score >= own_ref for score in rivals):
-            reason = _SPLIT_REASON_SIBLING
+            if sub["match"]["asset_id"] == match["asset_id"] or _same_picture(sub["match"], match):
+                reason = _SPLIT_REASON_SIBLING
+                break
     if reason is None:
         return decision
     return {**decision, "match": None, "reason": reason}
