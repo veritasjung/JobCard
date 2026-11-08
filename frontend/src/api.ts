@@ -46,7 +46,13 @@ export interface Step {
   symbol_source: string;
   needs_fallback: boolean;
   tts_audio_url: string | null;
+  /** 한 단계에 동작이 둘 이상일 때의 나누기 초안(검토 화면 전용, 근로자 응답에는 없다). */
+  split_suggestion?: string[] | null;
+  /** 나누기 힌트 사유. 있으면 검토 화면이 힌트를 띄운다. negation이면 초안 없이 사업주가 직접 쓴다. */
+  split_reason?: SplitReason | null;
 }
+
+export type SplitReason = "multi_action" | "negation";
 
 export interface Task {
   id: string;
@@ -285,8 +291,14 @@ export const api = {
   updateStep: (
     taskId: string,
     stepId: string,
-    patch: Partial<Pick<Step, "sentence" | "symbol_url" | "symbol_source">>,
+    patch: Partial<Pick<Step, "sentence" | "symbol_url" | "symbol_source">> & { dismiss_split?: boolean },
   ) => req<Step>(`/api/tasks/${taskId}/steps/${stepId}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  /** 사업주가 확정한 나누기 — 이 단계를 sentences 순서대로 새 단계들로 바꾼다(그림·음성은 서버가 새로 붙인다). */
+  splitStep: (taskId: string, stepId: string, sentences: string[]) =>
+    req<Task>(`/api/tasks/${taskId}/steps/${stepId}/split`, {
+      method: "POST",
+      body: JSON.stringify({ sentences }),
+    }),
   /** 자동 채택하지 못한 단계에 붙일 AAC 후보를 가져온다(검토 화면 후보 선택용). */
   stepSymbolCandidates: (taskId: string, stepId: string) =>
     req<StepSymbolCandidates>(`/api/tasks/${taskId}/steps/${stepId}/symbol-candidates`),

@@ -1401,7 +1401,7 @@ def search_for_step_detailed(keywords: list[str], context: dict | None = None,
     ctx = dict(context or {})
     decision = _decide_step(keywords, ctx, limit)
     sentence = str(ctx.get("sentence") or "").strip()
-    siblings = _clause_siblings(ctx, sentence)
+    siblings = _split_siblings(ctx, sentence)
     if siblings and decision["match"] is not None:
         decision = _split_step_gate(decision, sentence, siblings, ctx)
     return decision
@@ -1419,38 +1419,43 @@ def _decide_step(keywords: list[str], ctx: dict, limit: int = 5) -> dict:
 
 
 # ---- 나뉜 단계의 채택 기준(2026-11-08) -----------------------------------------------
-# 규칙 분해기가 한 문장을 절 단위로 나누면("포터필터 빼서 물에 헹궈" → "포터필터를 빼세요" /
-# "포터필터를 물에 헹궈 주세요") 단계 문장이 짧아져 낱말 겹침 점수가 흔들린다. 나누지 않은 원문을 한 번
-# 검색할 때보다 오답 채택이 늘었다(eval/README.md "단계 나누기" 절). 그래서 나뉜 단계에만 세 가지를 더 본다.
-#   1) 점수 하한을 올린다(AAC_SPLIT_MATCH_THRESHOLD, 기본 0.26).
+# 규칙 분해기(step_split)가 한 문장을 단계로 나누면("빈 상자는 접어서 분리수거함에 넣으세요" →
+# "빈 상자는 접으세요" / "상자를 분리수거함에 넣으세요") 단계 문장이 짧아져 낱말 겹침 점수가 흔들린다.
+# 나누지 않은 원문을 한 번 검색할 때보다 오답 채택이 늘었다(eval/README.md "단계 나누기 3차").
+# 그래서 분할기가 만든 단계 문장에만 세 가지를 더 본다. 사업주가 고친 문장·나뉘지 않은 문장은 예전 판정 그대로다.
+#   1) 점수 하한을 올린다(AAC_SPLIT_MATCH_THRESHOLD).
 #   2) 단계는 동작 하나다 — 그림의 동사가 단계의 중심 동사(동의 동사 포함)와 다르면, 점수가 아주
-#      높지 않은 한(AAC_SPLIT_VERB_FREE_SCORE, 기본 0.40) 넘긴다("엘리베이터를 타요" → '버튼을 누른다').
+#      높지 않은 한(AAC_SPLIT_VERB_FREE_SCORE) 넘긴다("엘리베이터를 타요" → '엘리베이터 버튼을 누른다').
 #   3) 같은 문장에서 나온 다른 단계가 같은 그림을 더 높은 점수로 골랐으면 넘긴다. 그림 하나는 동작
 #      하나에 붙는다 — 같은 그림이 두 단계에 붙으면 근로자가 두 단계를 구분할 수 없다. 점수가 같으면
 #      어느 단계 그림인지 근거가 없으므로 둘 다 넘긴다.
-# 값은 run_split_eval의 개발 부분(dev: 문항)에서만 골랐다. 임베딩 점수는 척도가 달라 1)·2)의 점수 기준은
-# 임베딩 없는 판정에만 쓰고, 임베딩 판정에는 동사 일치(예외 없이)와 3)만 건다 — 임베딩 경로는 재지 않았다.
+# 분할기가 만든 단계인지는 맥락의 raw_input(원문)을 다시 나눠 확인한다(decompose.split_siblings) — 백엔드는
+# 직무 생성·후보 조회·단계 추가 때 이미 raw_input을 보낸다. 값은 eval/run_split_eval.py --sweep이 dev 부분에서
+# 골랐다. 임베딩 점수는 척도가 달라 1)·2)의 점수 기준은 임베딩 없는 판정에만 쓰고, 임베딩 판정에는 동사 일치
+# (예외 없이)와 3)만 건다 — 임베딩 경로는 재지 않았다.
 _SPLIT_REASON_VERB = "verb_mismatch"
 _SPLIT_REASON_SIBLING = "sibling_picture"
+SPLIT_MATCH_THRESHOLD = 0.30
+SPLIT_VERB_FREE_SCORE = 0.40
 
 
 def split_gate_settings() -> tuple[float, float]:
-    return (_env_float("AAC_SPLIT_MATCH_THRESHOLD", 0.26),
-            _env_float("AAC_SPLIT_VERB_FREE_SCORE", 0.40))
+    return (_env_float("AAC_SPLIT_MATCH_THRESHOLD", SPLIT_MATCH_THRESHOLD),
+            _env_float("AAC_SPLIT_VERB_FREE_SCORE", SPLIT_VERB_FREE_SCORE))
 
 
-def _sibling_check_on() -> bool:
-    """3) 형제 단계 중복 검사. 끄는 것은 eval/run_split_eval.py --sweep 비교용이다."""
-    return os.getenv("AAC_SPLIT_SIBLING_CHECK", "on").strip().lower() not in ("0", "off", "false")
+def _env_on(name: str) -> bool:
+    return os.getenv(name, "on").strip().lower() not in ("0", "off", "false")
 
 
-def _clause_siblings(ctx: dict, sentence: str) -> list[str] | None:
+def _split_siblings(ctx: dict, sentence: str) -> list[str] | None:
+    """sentence가 원문을 분할기가 나눈 단계면 그 묶음. AAC_SPLIT_GATE=off는 평가 비교용이다."""
     raw = str(ctx.get("raw_input") or "").strip()
-    if not raw or not sentence:
+    if not raw or not sentence or not _env_on("AAC_SPLIT_GATE"):
         return None
     try:
         import decompose  # 순환 import를 피하려고 여기서 부른다(decompose는 local_aac를 늦게 부른다)
-        siblings = decompose.clause_siblings(raw, sentence)
+        siblings = decompose.split_siblings(raw, sentence)
     except Exception as e:  # noqa: BLE001 - 분해기 문제로 그림 매칭이 멈추면 안 된다
         logger.warning("단계 묶음을 못 찾아 나뉜 단계 기준을 건너뜁니다: %s", e)
         return None
@@ -1483,25 +1488,25 @@ def _gate_reason(decision: dict, sentence: str) -> str | None:
 
 def _split_step_gate(decision: dict, sentence: str, siblings: list[str], ctx: dict) -> dict:
     reason = _gate_reason(decision, sentence)
-    if reason is None:
+    if reason is None and _env_on("AAC_SPLIT_SIBLING_CHECK"):
         match = decision["match"]
         own_key = _step_key(sentence)
-        # 같은 묶음의 단계들을 같은 방식(문장만 질의)으로 판정해 같은 그림을 누가 가져가는지 본다.
         own_ref = match["score"]
         rivals = []
+        # 같은 묶음의 단계들을 같은 방식(문장만 질의)으로 판정해 같은 그림을 누가 가져가는지 본다.
+        # 자기 단계도 같은 방식으로 다시 재서 점수를 견준다(검색어가 붙은 질의와 척도를 맞춘다).
         for other in siblings:
-            sub_ctx = {**ctx, "sentence": other}
-            sub = _decide_step([], sub_ctx)
+            sub = _decide_step([], {**ctx, "sentence": other})
             if sub["match"] is None or _gate_reason(sub, other) is not None:
                 continue
-            same = (sub["match"]["asset_id"] == match["asset_id"] or _same_picture(sub["match"], match))
+            same = sub["match"]["asset_id"] == match["asset_id"] or _same_picture(sub["match"], match)
             if _step_key(other) == own_key:
                 if same:
-                    own_ref = sub["match"]["score"]  # 비교는 같은 질의 방식의 점수끼리
+                    own_ref = sub["match"]["score"]
                 continue
             if same:
                 rivals.append(sub["match"]["score"])
-        if any(score >= own_ref for score in rivals) and _sibling_check_on():
+        if any(score >= own_ref for score in rivals):
             reason = _SPLIT_REASON_SIBLING
     if reason is None:
         return decision

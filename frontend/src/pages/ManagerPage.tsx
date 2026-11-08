@@ -5,6 +5,7 @@ import { ActionChip } from "../actions";
 import { accessCodeText } from "../workerCodes";
 import { mergeStepMedia, useMediaRefresh } from "../media";
 import { cn } from "../cn";
+import SplitHint from "../components/SplitHint";
 
 const SAMPLE =
   "예: 택배 상자를 크기별로 분류하고, 큰 상자는 A구역으로 옮겨주세요. 그리고 5개씩 쌓아주세요. 마지막에 수량을 확인하세요.";
@@ -181,6 +182,37 @@ export default function ManagerPage() {
       delete next[stepId];
       return next;
     });
+  }
+
+  // 나누기 힌트: 사업주가 고친 문장들로 이 단계를 바꾼다(한 단계 = 그림 하나). 서버가 새 단계마다 그림·음성을 붙인다.
+  async function handleSplitStep(stepId: string, sentences: string[]) {
+    if (!task) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setTask(await api.splitStep(task.id, stepId, sentences));
+      unconfirmStep(stepId);
+      setStepCandidates((prev) => {
+        const next = { ...prev };
+        delete next[stepId];
+        return next;
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "단계 나누기에 실패했습니다.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDismissSplit(stepId: string) {
+    if (!task) return;
+    setError(null);
+    try {
+      const updated = await api.updateStep(task.id, stepId, { dismiss_split: true });
+      setTask({ ...task, steps: task.steps.map((s) => (s.id === stepId ? updated : s)) });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "힌트를 닫지 못했습니다.");
+    }
   }
 
   async function handlePickCandidate(stepId: string, match: AacMatch) {
@@ -625,6 +657,17 @@ export default function ManagerPage() {
                       <span className="text-[11px] font-semibold text-emerald-700">✓ 확인함</span>
                     )}
                   </div>
+
+                  {/* 한 단계에 동작이 둘 이상 — 나누기 제안(확정해야만 바뀐다). 게시한 뒤에는 띄우지 않는다. */}
+                  {s.split_reason && task.status !== "published" && (
+                    <SplitHint
+                      key={`${s.id}:${s.sentence}`}
+                      step={s}
+                      busy={busy}
+                      onSplit={(sentences) => handleSplitStep(s.id, sentences)}
+                      onDismiss={() => handleDismissSplit(s.id)}
+                    />
+                  )}
 
                   {/* 자동으로 못 고른 단계 — 재조회 결과에 따라 다르게 안내한다.
                       accepted : 쓸 만한 매칭을 찾음 → 한 번에 적용

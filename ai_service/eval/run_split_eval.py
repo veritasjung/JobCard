@@ -1,37 +1,33 @@
-"""규칙 분해기 단계 나누기 평가 — '몇 단계로 나눴는가'와 '나눈 단계마다 맞는 그림이 붙는가'.
+"""규칙 분해기 단계 나누기 평가 — 자동 분할의 정밀도, 나누기 제안의 범위, 나뉜 단계의 그림 정밀도.
 
-LLM 없이 도는 규칙 분해 경로(decompose._split_steps)를 잰다. GPT를 쓰지 않는 지금은 이 경로가
-사용자가 실제로 받는 분해다.
+LLM 없이 도는 규칙 분해 경로(decompose.plan_steps)를 잰다. GPT를 쓰지 않는 지금은 이 경로가 사용자가
+실제로 받는 분해다. 설계는 step_split 모듈 설명 — 확실한 꼴만 자동으로 나누고 나머지는 제안한다.
 
 실행:
     cd ai_service
     python -m eval.run_split_eval --gold <gold.json>              # 표 출력
     python -m eval.run_split_eval --gold <gold.json> --json out.json
-    python -m eval.run_split_eval --gold <gold.json> --verbose    # 단계 수가 틀린 문항 목록
-    python -m eval.run_split_eval --gold <gold.json> --sweep      # 나뉜 단계 기준값 고르기(dev 부분만)
+    python -m eval.run_split_eval --gold <gold.json> --verbose    # 자동 분할 문장·제안·오답 그림 목록
 
 정답 파일: [{uid, sentence, job, steps: [{text, gap, accept: [asset_id…]}]}]
     gap=false  그림이 있는 단계(accept에 정답 그림)
     gap=true   맞는 그림이 없는 단계(무엇을 자동 채택하든 오답)
     gap=null   그림 단계가 아닌 것(채점에서 뺀다)
 
-(a) 단계 수 — 정확도와 혼동표(정답 1 → 예측 2 …). 비교 대상:
-    legacy   c64ffc3의 _split_steps(문장부호·순서 접속어·'-고,' 쉼표만). 이 도구 안에만 둔다.
-    new      지금 decompose._split_steps(절 경계 분할).
-    new_no_manner  같은 것에서 방법·수단 동사 규칙(_MANNER_VERBS)만 끈 것 — 그 규칙의 값어치 측정용.
-(b) 그림 매칭 — local_aac(문장만 질의 = 규칙 폴백 경로, 임베딩 off, 직무는 문항의 job).
-    split    예측 단계 수가 정답과 같은 문항에서, 단계마다 고른 그림을 그 단계 정답과 비교한다.
-             correct_auto(정답 자동 채택) / wrong_auto(오답 자동 채택) / handoff(사람에게 넘김).
-             운영과 같이 raw_input(원문)을 맥락에 넣어 나뉜 단계 기준(local_aac._split_step_gate)이 걸린다.
-    split_nogate  같은 단계를 raw_input 없이 검색한 것(나뉜 단계 기준 없음) — 그 기준의 값어치 측정용.
-    unsplit  나누지 않은 원문을 한 번 검색해, 고른 그림이 어느 단계 정답에든 있으면 정답으로 친다
-             (같은 문항 집합에서 비교한다).
+보고 항목
+(1) 자동 분할 — 새 분할기가 legacy(c64ffc3: 문장부호·순서 접속어·'-고,' 쉼표)보다 더 나눈 문장이 '자동 분할'이다.
+    정밀도 = 자동 분할 문장 중 단계 수가 정답과 같은 비율. 재현율 = 정답이 여러 단계인 문장 중 자동 분할로 단계 수를
+    맞춘 비율. 자동 분할로 만든 문장 전체를 함께 내 사람이 문법을 검토한다(--verbose).
+(2) 부정 뒤집힘 — 부정 표현(step_split.has_negation)이 든 조각을 자동으로 나눈 수. 정답셋과 아래 NEGATION_PROBES
+    (일반 부정 지시문 묶음 — 정답셋 문구가 아니다) 둘 다에서 센다. 0이어야 한다.
+(3) 제안 범위 — 정답이 여러 단계인데 자동으로 맞게 나누지 못한 문장 중 힌트(split_reason)가 붙은 비율, 초안 문장
+    (split_suggestion)이 정답 단계 수와 같은 비율. 정답이 한 단계인 문장에 힌트가 붙은 수(헛힌트)도 센다.
+(4) 그림 정밀도 — local_aac(문장만 질의 = 규칙 폴백 경로, 임베딩 off, 직무는 문항의 job, 원문은 raw_input).
+    auto_split  자동 분할로 단계 수가 맞은 문항에서 단계마다 고른 그림을 그 단계 정답과 비교(단계 단위).
+    unsplit     같은 문항의 원문을 한 번 검색해, 고른 그림이 어느 단계 정답에든 있으면 정답(문항 단위).
+    pipeline    정답셋 전체에서 새 분할기 단계 vs legacy 단계의 오답 자동 채택 합계(단계 수가 다르면 정답 단계
+                전체의 정답 그림 합집합으로 판정 — 관대하다). "오답 채택 총수가 늘지 않는다"를 본다.
     정밀도 = correct_auto / (correct_auto + wrong_auto).
-    판정 수가 다르다 — unsplit은 문항당 1번, split은 단계마다 1번 판정한다. 그래서 건수와 함께
-    판정당 오답률(wrong_auto / 판정 수)과 문항 단위를 같이 낸다. 문항 단위는 unsplit과 같은 잣대다:
-    단계 중 하나라도 오답 채택이면 오답, 오답 없이 정답 채택이 하나라도 있으면 정답, 아니면 넘김.
-    단계 전부가 정답 채택인 문항 수(all_correct)도 따로 센다.
-    부분: dev(개발 — 나뉜 단계 기준값을 여기서만 골랐다) / held(골든·블라인드1, 고르는 데 안 쓴 나머지).
 
 네트워크·LLM을 쓰지 않는다. 같은 커밋·같은 정답 파일이면 결과가 같다(결정적).
 """
@@ -50,8 +46,31 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["AAC_EMBEDDINGS"] = "off"  # 임베딩 off 고정(키가 있어도 API를 부르지 않는다)
 
 import decompose  # noqa: E402
+import step_split  # noqa: E402
 from eval.run_match_eval import _expand_accept, _group_index  # noqa: E402
 from local_aac import search_for_step_detailed  # noqa: E402
+
+# 일반 부정 지시문(정답셋과 무관하게 쓴 묶음). 어느 것도 자동으로 나뉘면 안 된다.
+NEGATION_PROBES = (
+    "버리지 말고 모아 두세요.",
+    "상자를 열지 말고 창고에 옮기세요.",
+    "장갑을 벗지 말고 칼을 닦으세요.",
+    "물을 틀면 안 되고 걸레로 닦으세요.",
+    "손님 물건은 만지지 말고 직원을 부르세요.",
+    "뜨거운 컵은 맨손으로 잡지 않고 쟁반에 올려요.",
+    "냉동고 문을 열어 두면 안 돼요.",
+    "기계를 끄지 않고 청소하면 안 돼요.",
+    "약품을 섞지 말고 따로 보관하세요.",
+    "상자를 접고 테이프는 버리지 마세요.",
+    "바닥이 젖었으면 걷지 말고 기다리세요.",
+    "음식을 담고 뚜껑은 닫지 마세요.",
+    "포장을 뜯지 않고 선반에 올려요.",
+    "빈 병을 씻고 절대 깨지 마세요.",
+    "카드를 받아서 함부로 접지 마세요.",
+    "전원을 안 끄고 필터를 갈면 위험해요.",
+    "봉투를 못 묶었으면 버리지 마세요.",
+    "의자를 밀고 테이블은 옮기지 마세요.",
+)
 
 
 # --- c64ffc3의 분할기(비교 기준선). 운영 코드에는 남기지 않는다. -------------------------
@@ -71,20 +90,17 @@ def _split_steps_legacy(text: str) -> list[str]:
     return chunks
 
 
-SPLITTERS = {
-    "legacy": _split_steps_legacy,
-    "new": lambda text: decompose._split_steps(text),
-    "new_no_manner": lambda text: decompose._split_steps(text, manner=False),
-}
+def _new_steps(plans: list[step_split.SplitOutcome]) -> list[str]:
+    """운영 단계 문장(decompose._rule_steps와 같은 모양)."""
+    return [decompose._plain(piece) if p.auto else piece for p in plans for piece in p.steps]
 
 
 # --- 매칭 ---------------------------------------------------------------------------
-_MATCH_CACHE: dict[tuple[str, str], dict] = {}
+_MATCH_CACHE: dict[tuple[str, str, str], dict] = {}
 
 
-def match(text: str, job: str, raw: str | None = None) -> dict:
-    """규칙 폴백 경로와 같은 질의(문장만, action_type 'other')로 그림을 고른다.
-    raw(원문)를 주면 운영처럼 맥락의 raw_input에 넣는다 — 나뉜 단계면 나뉜 단계 기준이 걸린다."""
+def match(text: str, job: str, raw: str = "") -> dict:
+    """규칙 폴백 경로와 같은 질의(문장만, action_type 'other')로 그림을 고른다. raw는 운영처럼 맥락의 raw_input."""
     key = (text, job, raw)
     if key not in _MATCH_CACHE:
         ctx = {"sentence": text, "action_type": "other"}
@@ -94,8 +110,8 @@ def match(text: str, job: str, raw: str | None = None) -> dict:
             ctx["raw_input"] = raw
         d = search_for_step_detailed([], ctx)
         chosen = d["match"]["asset_id"] if d["match"] else None
-        top = d["candidates"][0]["asset_id"] if d["candidates"] else None
-        _MATCH_CACHE[key] = {"chosen": chosen, "reason": d["reason"], "top": top}
+        _MATCH_CACHE[key] = {"chosen": chosen, "reason": d["reason"],
+                             "score": d["match"]["score"] if d["match"] else None}
     return _MATCH_CACHE[key]
 
 
@@ -114,27 +130,38 @@ def _tally(outcomes: list[str]) -> dict:
         "wrong_auto": c["wrong_auto"],
         "handoff": c["handoff"],
         "precision": round(c["correct_auto"] / acc, 3) if acc else None,
-        "wrong_per_decision": round(c["wrong_auto"] / len(outcomes), 3) if outcomes else None,
     }
 
 
-def _item_outcome(outcomes: list[str]) -> str:
-    """문항 단위(unsplit과 같은 잣대): 하나라도 오답 채택이면 wrong, 오답 없이 정답 채택이 있으면 correct."""
-    if "wrong_auto" in outcomes:
-        return "wrong_auto"
-    if "correct_auto" in outcomes:
-        return "correct_auto"
-    return "handoff"
+def _ratio(a: int, b: int) -> float | None:
+    return round(a / b, 3) if b else None
 
 
-def _item_tally(per_item: list[list[str]]) -> dict:
-    t = _tally([_item_outcome(o) for o in per_item])
-    t["all_correct"] = sum(1 for o in per_item if o and all(x == "correct_auto" for x in o))
-    return t
-
-
-PARTS = {"all": None, "dev": ("dev",), "held": ("golden", "blind1")}
-MATCH_MODES = ("split", "split_nogate")
+def _score_steps(texts: list[str], gold_steps: list[dict], job: str, raw: str, expand) -> list[dict]:
+    """단계 문장마다 그림을 고르고 판정한다. 단계 수가 같으면 순서대로 맞추고, 다르면 정답 그림 합집합으로 본다."""
+    scored = [s for s in gold_steps if s.get("gap") is not None]
+    union = expand(a for s in scored for a in (s.get("accept") or []))
+    any_gap = any(s.get("gap") for s in scored)
+    out = []
+    aligned = len(texts) == len(gold_steps)
+    for k, text in enumerate(texts):
+        if aligned:
+            g = gold_steps[k]
+            if g.get("gap") is None:
+                continue
+            acc = set() if g.get("gap") else expand(g.get("accept") or [])
+            gold_text = g["text"]
+        else:
+            if not scored:
+                continue
+            acc = union
+            gold_text = None
+            if any_gap and not union:
+                acc = set()
+        m = match(text, job, raw)
+        out.append({"text": text, "gold": gold_text, "chosen": m["chosen"], "reason": m["reason"],
+                    "outcome": _judge(m["chosen"], acc)})
+    return out
 
 
 def evaluate(gold: list[dict]) -> dict:
@@ -145,175 +172,242 @@ def evaluate(gold: list[dict]) -> dict:
 
     items = []
     for item in gold:
+        sent = item["sentence"]
         steps = item["steps"]
-        gold_n = len(steps)
-        preds = {name: fn(item["sentence"]) for name, fn in SPLITTERS.items()}
-        scored_steps = [s for s in steps if s.get("gap") is not None]
-        union = expand(a for s in scored_steps for a in (s.get("accept") or []))
-        row = {"uid": item["uid"], "job": item.get("job", ""), "sentence": item["sentence"],
-               "gold_steps": [s["text"] for s in steps], "gold_n": gold_n, "pred": preds}
-        # 원문 한 번 검색(나누지 않은 기준선). 그림 단계가 하나도 없으면 채점하지 않는다.
-        if scored_steps:
-            m = match(item["sentence"], item.get("job", ""))
-            row["unsplit"] = {"chosen": m["chosen"], "reason": m["reason"],
-                              "outcome": _judge(m["chosen"], union)}
-        # 단계별 검색(단계 수가 맞을 때만 정렬해 채점한다).
-        for mode in MATCH_MODES:
-            row[mode] = {}
-        for name, pred in preds.items():
-            if len(pred) != gold_n:
-                continue
-            for mode in MATCH_MODES:
-                per = []
-                for text, g in zip(pred, steps):
-                    if g.get("gap") is None:
-                        continue
-                    m = match(text, item.get("job", ""), item["sentence"] if mode == "split" else None)
-                    acc = set() if g.get("gap") else expand(g.get("accept") or [])
-                    per.append({"text": text, "gold": g["text"], "chosen": m["chosen"],
-                                "reason": m["reason"], "outcome": _judge(m["chosen"], acc)})
-                row[mode][name] = per
+        job = item.get("job", "")
+        plans = decompose.plan_steps(sent)
+        new = _new_steps(plans)
+        legacy = _split_steps_legacy(sent)
+        row = {
+            "uid": item["uid"], "job": job, "sentence": sent, "gold_n": len(steps),
+            "gold_steps": [s["text"] for s in steps],
+            "legacy": legacy, "new": new,
+            "auto": len(new) > len(legacy),
+            # 부정이 든 조각을 자동으로 나눴으면 뒤집힘 위험(0이어야 한다)
+            "negation_auto": any(p.auto and step_split.has_negation(c)
+                                 for p, c in zip(plans, decompose._split_steps(sent))),
+            "hints": [{"reason": p.reason, "suggestion": p.suggestion, "why_not": p.why_not}
+                      for p in plans if p.reason],
+        }
+        scored = [s for s in steps if s.get("gap") is not None]
+        if scored:
+            union = expand(a for s in scored for a in (s.get("accept") or []))
+            m = match(sent, job, sent)
+            row["unsplit"] = {"chosen": m["chosen"], "outcome": _judge(m["chosen"], union)}
+            row["new_match"] = _score_steps(new, steps, job, sent, expand)
+            row["legacy_match"] = _score_steps(legacy, steps, job, sent, expand)
         items.append(row)
 
-    report: dict = {"n_items": len(items), "counts": {}, "matching": {}}
-    for name in SPLITTERS:
-        conf = Counter((r["gold_n"], min(len(r["pred"][name]), 4)) for r in items)
-        correct = sum(1 for r in items if len(r["pred"][name]) == r["gold_n"])
-        single = [r for r in items if r["gold_n"] == 1]
-        multi = [r for r in items if r["gold_n"] > 1]
-        report["counts"][name] = {
-            "accuracy": round(correct / len(items), 3) if items else 0.0,
-            "correct": correct,
-            "single_kept": sum(1 for r in single if len(r["pred"][name]) == 1),
-            "single_total": len(single),
-            "multi_exact": sum(1 for r in multi if len(r["pred"][name]) == r["gold_n"]),
-            "multi_total": len(multi),
+    report: dict = {"n_items": len(items)}
+
+    # (a) 단계 수
+    counts = {}
+    for name in ("legacy", "new"):
+        conf = Counter((r["gold_n"], min(len(r[name]), 4)) for r in items)
+        correct = sum(1 for r in items if len(r[name]) == r["gold_n"])
+        counts[name] = {
+            "accuracy": _ratio(correct, len(items)), "correct": correct,
+            "single_kept": sum(1 for r in items if r["gold_n"] == 1 and len(r[name]) == 1),
+            "single_total": sum(1 for r in items if r["gold_n"] == 1),
+            "multi_exact": sum(1 for r in items if r["gold_n"] > 1 and len(r[name]) == r["gold_n"]),
+            "multi_total": sum(1 for r in items if r["gold_n"] > 1),
             "confusion": {f"{g}->{p}": n for (g, p), n in sorted(conf.items())},
         }
-    # 예전이 한 단계로 지킨 한 동작 문장을 새 규칙이 쪼갠 수 vs 예전이 못 나눈 여러 동작 문장을 새 규칙이 맞춘 수
-    for name in ("new", "new_no_manner"):
-        broke = [r["uid"] for r in items if r["gold_n"] == 1 and len(r["pred"]["legacy"]) == 1
-                 and len(r["pred"][name]) != 1]
-        fixed = [r["uid"] for r in items if r["gold_n"] > 1 and len(r["pred"]["legacy"]) != r["gold_n"]
-                 and len(r["pred"][name]) == r["gold_n"]]
-        lost = [r["uid"] for r in items if len(r["pred"]["legacy"]) == r["gold_n"]
-                and len(r["pred"][name]) != r["gold_n"]]
-        report["counts"][name].update({"single_broken_vs_legacy": len(broke),
-                                       "fixed_vs_legacy": len(fixed), "lost_vs_legacy": len(lost)})
+    report["counts"] = counts
 
-    for name in SPLITTERS:
-        out: dict = {}
-        for part, prefixes in PARTS.items():
-            agreed = [r for r in items if name in r["split"] and "unsplit" in r
-                      and (prefixes is None or r["uid"].split(":")[0] in prefixes)]
-            for scope, rows in (("all", agreed), ("multi", [r for r in agreed if r["gold_n"] > 1])):
-                block = {"items": len(rows),
-                         "unsplit": _tally([r["unsplit"]["outcome"] for r in rows])}
-                for mode in MATCH_MODES:
-                    block[mode] = _tally([s["outcome"] for r in rows for s in r[mode][name]])
-                    block[mode + "_items"] = _item_tally([[s["outcome"] for s in r[mode][name]]
-                                                          for r in rows])
-                out[f"{part}/{scope}"] = block
-        report["matching"][name] = out
-    report["matching"]["unsplit_all"] = _tally([r["unsplit"]["outcome"] for r in items if "unsplit" in r])
+    # (1) 자동 분할
+    auto = [r for r in items if r["auto"]]
+    auto_ok = [r for r in auto if len(r["new"]) == r["gold_n"]]
+    multi = [r for r in items if r["gold_n"] > 1]
+    multi_by_auto = [r for r in multi if r["auto"] and len(r["new"]) == r["gold_n"]]
+    report["auto_split"] = {
+        "sentences": len(auto), "gold_count_match": len(auto_ok),
+        "precision": _ratio(len(auto_ok), len(auto)),
+        "recall": _ratio(len(multi_by_auto), len(multi)), "recall_hits": len(multi_by_auto),
+        "multi_total": len(multi),
+        "wrong": [{"uid": r["uid"], "sentence": r["sentence"], "gold_n": r["gold_n"], "new": r["new"]}
+                  for r in auto if len(r["new"]) != r["gold_n"]],
+        "generated": [{"uid": r["uid"], "sentence": r["sentence"], "steps": r["new"]} for r in auto],
+    }
+
+    # (2) 부정 뒤집힘
+    probe_flips = []
+    for text in NEGATION_PROBES:
+        plans = decompose.plan_steps(text)
+        if any(p.auto and step_split.has_negation(c) for p, c in zip(plans, decompose._split_steps(text))):
+            probe_flips.append({"sentence": text, "steps": _new_steps(plans)})
+    report["negation"] = {
+        "gold_negation_auto": sum(1 for r in items if r["negation_auto"]),
+        "probe_total": len(NEGATION_PROBES), "probe_auto_split": len(probe_flips), "probe_flips": probe_flips,
+        "probe_hinted": sum(1 for t in NEGATION_PROBES
+                            if any(p.reason == "negation" for p in decompose.plan_steps(t))),
+    }
+
+    # (3) 제안 범위
+    # 정답이 여러 단계인데 새 분할기 단계 수가 틀린 문장(예전 쉼표 규칙으로 이미 맞게 나뉜 문장은 뺀다)
+    not_auto = [r for r in multi if len(r["new"]) != r["gold_n"]]
+    hinted = [r for r in not_auto if r["hints"]]
+    drafted = [r for r in hinted
+               if len(r["hints"]) == 1 and r["hints"][0]["suggestion"]
+               and len(r["new"]) - 1 + len(r["hints"][0]["suggestion"]) == r["gold_n"]]
+    single = [r for r in items if r["gold_n"] == 1]
+    false_hints = [r for r in single if r["hints"]]
+    why = Counter(w for r in not_auto for h in r["hints"] for w in h["why_not"])
+    report["suggestions"] = {
+        "multi_not_auto": len(not_auto), "hinted": len(hinted), "coverage": _ratio(len(hinted), len(not_auto)),
+        "draft_count_match": len(drafted), "draft_coverage": _ratio(len(drafted), len(not_auto)),
+        "uncovered": [r["sentence"] for r in not_auto if not r["hints"]],
+        "single_total": len(single), "false_hints": len(false_hints),
+        "false_hint_sentences": [r["sentence"] for r in false_hints],
+        "why_not_auto": dict(why.most_common()),
+        "with_reason": dict(Counter(h["reason"] for r in items for h in r["hints"])),
+    }
+
+    # (4) 그림 정밀도
+    aligned = [r for r in auto_ok if "new_match" in r]
+    report["matching"] = {
+        "auto_split_items": len(aligned),
+        "auto_split_steps": _tally([s["outcome"] for r in aligned for s in r["new_match"]]),
+        "unsplit_same_items": _tally([r["unsplit"]["outcome"] for r in aligned]),
+        "auto_split_all_steps": _tally([s["outcome"] for r in auto if "new_match" in r for s in r["new_match"]]),
+        "unsplit_all_auto_items": _tally([r["unsplit"]["outcome"] for r in auto if "unsplit" in r]),
+        "pipeline_new": _tally([s["outcome"] for r in items if "new_match" in r for s in r["new_match"]]),
+        "pipeline_legacy": _tally([s["outcome"] for r in items if "legacy_match" in r for s in r["legacy_match"]]),
+        "wrong_steps": [{"uid": r["uid"], "text": s["text"], "chosen": s["chosen"], "gold": s["gold"]}
+                        for r in auto if "new_match" in r for s in r["new_match"]
+                        if s["outcome"] == "wrong_auto"],
+    }
     report["items"] = items
     return report
 
 
 def _fmt(t: dict) -> str:
     p = "-" if t["precision"] is None else f"{t['precision']:.3f}"
-    w = "-" if t["wrong_per_decision"] is None else f"{t['wrong_per_decision']:.3f}"
-    return f"{t['n']:>4} {t['correct_auto']:>5} {t['wrong_auto']:>5} {t['handoff']:>5}  {p:>6}  {w:>6}"
+    return f"{t['n']:>4} {t['correct_auto']:>5} {t['wrong_auto']:>5} {t['handoff']:>5}  {p:>6}"
 
 
 def print_report(report: dict, verbose: bool = False) -> None:
     print(f"\n문항 {report['n_items']}개")
     print("\n(a) 단계 수")
-    print(f"{'분할기':<15}{'정확도':>8}{'맞음':>6}{'1단계 유지':>12}{'여러 단계 정확':>14}{'한 동작 쪼갬*':>14}"
-          f"{'고침*':>7}{'잃음*':>7}")
+    print(f"{'분할기':<10}{'정확도':>8}{'맞음':>6}{'1단계 유지':>12}{'여러 단계 정확':>14}")
     for name, c in report["counts"].items():
-        print(f"{name:<15}{c['accuracy']:>8.3f}{c['correct']:>6}"
-              f"{c['single_kept']:>7}/{c['single_total']:<4}{c['multi_exact']:>9}/{c['multi_total']:<4}"
-              f"{c.get('single_broken_vs_legacy', '-'):>14}{c.get('fixed_vs_legacy', '-'):>7}"
-              f"{c.get('lost_vs_legacy', '-'):>7}")
-    print("  * legacy 대비: 예전이 한 단계로 지킨 한 동작 문장을 쪼갠 수 / 예전이 틀린 문항을 맞춘 수 / 예전이 맞힌 문항을 틀린 수")
-    print("\n  혼동표(정답 단계 수->예측 단계 수)")
+        print(f"{name:<10}{c['accuracy']:>8.3f}{c['correct']:>6}{c['single_kept']:>7}/{c['single_total']:<4}"
+              f"{c['multi_exact']:>9}/{c['multi_total']:<4}")
     for name, c in report["counts"].items():
-        print(f"  {name:<15}" + "  ".join(f"{k}:{v}" for k, v in c["confusion"].items()))
+        print(f"  혼동표 {name:<8}" + "  ".join(f"{k}:{v}" for k, v in c["confusion"].items()))
 
-    print("\n(b) 그림 매칭 — 단계 수가 맞은 문항(gap=null 단계 제외). 판정당 오답 = 오답 / 판정 수")
-    print("    단계별 = 단계마다 판정, 문항 단위 = 하나라도 오답이면 오답·오답 없이 정답 채택이 있으면 정답")
-    labels = (("unsplit", "원문 한 번"), ("split", "단계별(나뉜 단계 기준)"),
-              ("split_items", "  문항 단위"), ("split_nogate", "단계별(기준 없음)"),
-              ("split_nogate_items", "  문항 단위"))
-    for name in ("new",) + tuple(n for n in SPLITTERS if n not in ("new",)):
-        print(f"\n  [{name}]{'':<26}{'n':>4} {'정답':>5} {'오답':>5} {'넘김':>5}  {'정밀도':>6}  {'판정당오답':>6}")
-        for key, block in report["matching"][name].items():
-            print(f"  {key} (문항 {block['items']})")
-            for mode, label in labels:
-                extra = f"  단계 전부 정답 {block[mode]['all_correct']}" if "all_correct" in block[mode] else ""
-                print(f"    {label:<30}{_fmt(block[mode])}{extra}")
-        if not verbose:
-            break
-    print(f"\n{'원문 한 번(전체 문항)':<34}{_fmt(report['matching']['unsplit_all'])}")
+    a = report["auto_split"]
+    print(f"\n(1) 자동 분할: {a['sentences']}문장, 단계 수 정답 {a['gold_count_match']} → 정밀도 {a['precision']}"
+          f" / 재현율 {a['recall']} ({a['recall_hits']}/{a['multi_total']})")
+    for w in a["wrong"]:
+        print(f"    단계 수 틀림 {w['gold_n']}->{len(w['new'])}: {w['sentence']}  =>  {' | '.join(w['new'])}")
+
+    n = report["negation"]
+    print(f"\n(2) 부정 뒤집힘: 정답셋 {n['gold_negation_auto']} / 부정 묶음 {n['probe_auto_split']}/{n['probe_total']}"
+          f" 자동 분할(힌트 'negation' {n['probe_hinted']})")
+    for f in n["probe_flips"]:
+        print(f"    !! {f['sentence']} => {' | '.join(f['steps'])}")
+
+    s = report["suggestions"]
+    print(f"\n(3) 제안: 단계 수를 못 맞춘 여러 단계 문장 {s['multi_not_auto']} 중 힌트 {s['hinted']} → 범위 {s['coverage']}"
+          f", 초안 단계 수 정답 {s['draft_count_match']} ({s['draft_coverage']})")
+    print(f"    한 단계 문장 {s['single_total']} 중 헛힌트 {s['false_hints']}")
+    print(f"    자동 분할을 막은 이유: {s['why_not_auto']}")
+    for u in s["uncovered"]:
+        print(f"    힌트 없음: {u}")
+
+    m = report["matching"]
+    print(f"\n(4) 그림 매칭{'':<26}{'n':>4} {'정답':>5} {'오답':>5} {'넘김':>5}  {'정밀도':>6}")
+    print(f"  자동 분할(단계 수 맞음) {m['auto_split_items']}문항")
+    print(f"    {'단계별':<34}{_fmt(m['auto_split_steps'])}")
+    print(f"    {'같은 문항 원문 한 번':<34}{_fmt(m['unsplit_same_items'])}")
+    print("  자동 분할 문항 전체(단계 수 틀린 문항은 합집합 판정)")
+    print(f"    {'단계별':<34}{_fmt(m['auto_split_all_steps'])}")
+    print(f"    {'같은 문항 원문 한 번':<34}{_fmt(m['unsplit_all_auto_items'])}")
+    print("  정답셋 전체 파이프라인(오답 채택 총수)")
+    print(f"    {'new':<34}{_fmt(m['pipeline_new'])}")
+    print(f"    {'legacy':<34}{_fmt(m['pipeline_legacy'])}")
 
     if verbose:
-        print("\n단계 수가 틀린 문항(new)")
+        print("\n자동 분할로 만든 문장(문법 검토용)")
+        for g in a["generated"]:
+            print(f"  {g['sentence']}\n      => {' | '.join(g['steps'])}")
+        print("\n제안 초안")
         for r in report["items"]:
-            if len(r["pred"]["new"]) != r["gold_n"]:
-                print(f"  {r['gold_n']}->{len(r['pred']['new'])} {r['sentence']}  =>  {' | '.join(r['pred']['new'])}")
-        print("\n오답 자동 채택(new 단계별)")
-        for r in report["items"]:
-            for s in r["split"].get("new", []):
-                if s["outcome"] == "wrong_auto":
-                    print(f"  {s['text']}  → {s['chosen']}   (정답 단계: {s['gold']})")
+            for h in r["hints"]:
+                draft = " | ".join(h["suggestion"]) if h["suggestion"] else "(초안 없음)"
+                print(f"  [{h['reason']}] {r['sentence']}  =>  {draft}   ({','.join(h['why_not'])})")
+        print("\n오답 자동 채택(자동 분할 단계)")
+        for w in m["wrong_steps"]:
+            print(f"  {w['text']}  → {w['chosen']}   (정답 단계: {w['gold']})")
 
 
 # --- 나뉜 단계 기준값 고르기 -----------------------------------------------------------
 SWEEP_THRESHOLDS = (0.215, 0.23, 0.24, 0.26, 0.28, 0.30)
 SWEEP_VERB_FREE = (0.30, 0.35, 0.40, 0.45, 9.0)   # 9.0 = 동사가 다르면 점수와 상관없이 넘김
+PARTS = {"all": None, "dev": ("dev",), "held": ("golden", "blind1")}
+_GATE_KEYS = ("AAC_SPLIT_GATE", "AAC_SPLIT_MATCH_THRESHOLD", "AAC_SPLIT_VERB_FREE_SCORE", "AAC_SPLIT_SIBLING_CHECK")
+
+
+def _auto_items(gold: list[dict]) -> list[tuple[dict, list[str]]]:
+    """자동 분할로 단계 수가 정답과 같아진 문항과 그 단계 문장."""
+    out = []
+    for item in gold:
+        new = _new_steps(decompose.plan_steps(item["sentence"]))
+        legacy = _split_steps_legacy(item["sentence"])
+        if len(new) > len(legacy) and len(new) == len(item["steps"]):
+            if any(s.get("gap") is not None for s in item["steps"]):
+                out.append((item, new))
+    return out
+
+
+def _part_of(uid: str, part: str) -> bool:
+    prefixes = PARTS[part]
+    return prefixes is None or uid.split(":")[0] in prefixes
 
 
 def sweep(gold: list[dict], part: str = "dev") -> dict:
-    """나뉜 단계 기준(점수 하한 T, 동사 예외 점수 H, 형제 중복 검사)을 part 부분의 여러 단계 문항에서만 훑는다.
+    """나뉜 단계 기준(점수 하한 T, 동사 예외 점수 H, 형제 중복 검사)을 자동 분할 문항에서 훑는다.
 
-    고르는 규칙(값을 보기 전에 정했다): 원문 한 번보다 오답이 많거나 정밀도가 낮은 설정은 뺀다. 남은 것 중
-    (1) 오답 채택이 가장 적고 (2) 정답 채택이 가장 많고 (3) T가 낮고(점수 기준을 덜 바꾸고) (4) H가 높고
-    (동사 예외가 좁고) (5) 형제 중복 검사를 켠 설정. 오답 그림이 넘김보다 해롭다는 서비스 원칙의 순서다.
+    고르는 규칙(값을 보기 전에 정했다, 2차 시도와 같다): part 부분에서 원문 한 번보다 오답이 많거나 정밀도가 낮은
+    설정은 뺀다. 남은 것 중 (1) 오답 채택이 가장 적고 (2) 정답 채택이 가장 많고 (3) T가 낮고(점수 기준을 덜 바꾸고)
+    (4) H가 높고(동사 예외가 좁고) (5) 형제 중복 검사를 켠 설정. 오답 그림이 넘김보다 해롭다는 서비스 원칙의 순서다.
+    다른 부분(held)의 값은 고른 뒤에 보고만 한다.
     """
     id_to_group, group_to_ids = _group_index()
-    prefixes = PARTS[part]
-    items = []
-    for item in gold:
-        if prefixes is not None and item["uid"].split(":")[0] not in prefixes:
-            continue
-        pred = decompose._split_steps(item["sentence"])
-        if len(item["steps"]) < 2 or len(pred) != len(item["steps"]):
-            continue
-        scored = [(t, g) for t, g in zip(pred, item["steps"]) if g.get("gap") is not None]
-        if not scored:
-            continue
-        union = _expand_accept([a for _, g in scored for a in (g.get("accept") or [])],
-                               id_to_group, group_to_ids)
-        items.append((item, scored, union))
-    base = _tally([_judge(match(it["sentence"], it.get("job", ""))["chosen"], union)
-                   for it, _, union in items])
-    keys = ("AAC_SPLIT_MATCH_THRESHOLD", "AAC_SPLIT_VERB_FREE_SCORE", "AAC_SPLIT_SIBLING_CHECK")
-    saved = {k: os.environ.get(k) for k in keys}
+
+    def expand(ids):
+        return _expand_accept(list(ids), id_to_group, group_to_ids)
+
+    items = _auto_items(gold)
+    saved = {k: os.environ.get(k) for k in _GATE_KEYS}
+
+    def run(env: dict) -> dict:
+        os.environ.update(env)
+        _MATCH_CACHE.clear()
+        res = {}
+        for name in PARTS:
+            outs, base = [], []
+            for item, new in items:
+                if not _part_of(item["uid"], name):
+                    continue
+                scored = [g for g in item["steps"] if g.get("gap") is not None]
+                union = expand(a for g in scored for a in (g.get("accept") or []))
+                base.append(_judge(match(item["sentence"], item.get("job", ""), item["sentence"])["chosen"], union))
+                outs += [s["outcome"] for s in _score_steps(new, item["steps"], item.get("job", ""),
+                                                            item["sentence"], expand)]
+            res[name] = {"split": _tally(outs), "unsplit": _tally(base)}
+        return res
+
     rows = []
     try:
+        rows.append({"gate": "off", **run({"AAC_SPLIT_GATE": "off"})})
         for sib in ("on", "off"):
             for t in SWEEP_THRESHOLDS:
                 for h in SWEEP_VERB_FREE:
-                    os.environ.update({keys[0]: str(t), keys[1]: str(h), keys[2]: sib})
-                    _MATCH_CACHE.clear()
-                    outs = []
-                    for it, scored, _ in items:
-                        for text, g in scored:
-                            acc = set() if g.get("gap") else _expand_accept(list(g.get("accept") or []),
-                                                                             id_to_group, group_to_ids)
-                            outs.append(_judge(match(text, it.get("job", ""), it["sentence"])["chosen"], acc))
-                    rows.append({"threshold": t, "verb_free": h, "sibling_check": sib, **_tally(outs)})
+                    rows.append({"gate": "on", "threshold": t, "verb_free": h, "sibling_check": sib,
+                                 **run({"AAC_SPLIT_GATE": "on", "AAC_SPLIT_MATCH_THRESHOLD": str(t),
+                                        "AAC_SPLIT_VERB_FREE_SCORE": str(h), "AAC_SPLIT_SIBLING_CHECK": sib})})
     finally:
         for k, v in saved.items():
             if v is None:
@@ -321,23 +415,32 @@ def sweep(gold: list[dict], part: str = "dev") -> dict:
             else:
                 os.environ[k] = v
         _MATCH_CACHE.clear()
-    ok = [r for r in rows if r["wrong_auto"] <= base["wrong_auto"]
-          and (r["precision"] or 0) >= (base["precision"] or 0)]
-    chosen = min(ok, key=lambda r: (r["wrong_auto"], -r["correct_auto"], r["threshold"], -r["verb_free"],
-                                    r["sibling_check"] != "on")) if ok else None
-    return {"part": part, "items": len(items), "unsplit": base, "rows": rows, "chosen": chosen}
+    base = rows[0][part]["unsplit"]
+    ok = [r for r in rows[1:] if r[part]["split"]["wrong_auto"] <= base["wrong_auto"]
+          and (r[part]["split"]["precision"] or 0) >= (base["precision"] or 0)]
+    chosen = min(ok, key=lambda r: (r[part]["split"]["wrong_auto"], -r[part]["split"]["correct_auto"],
+                                    r["threshold"], -r["verb_free"], r["sibling_check"] != "on")) if ok else None
+    return {"part": part, "items": {k: sum(1 for it, _ in items if _part_of(it["uid"], k)) for k in PARTS},
+            "rows": rows, "chosen": chosen}
 
 
 def print_sweep(res: dict) -> None:
-    b = res["unsplit"]
-    print(f"\n나뉜 단계 기준 훑기 — {res['part']} 부분 여러 단계 문항 {res['items']}개")
-    print(f"  원문 한 번: 정답 {b['correct_auto']} / 오답 {b['wrong_auto']} / 정밀도 {b['precision']}")
-    print(f"  {'형제검사':<6}{'T':>7}{'H':>6}{'정답':>6}{'오답':>6}{'넘김':>6}{'정밀도':>8}")
+    part = res["part"]
+    print(f"\n나뉜 단계 기준 훑기 — 고르는 부분 {part}, 자동 분할 문항 {res['items']}")
+    b = res["rows"][0]
+    for name in PARTS:
+        u = b[name]["unsplit"]
+        print(f"  원문 한 번 [{name}]: 정답 {u['correct_auto']} / 오답 {u['wrong_auto']} / 정밀도 {u['precision']}")
+    print(f"  {'설정':<22}" + "".join(f"{'[' + n + '] 정답/오답/넘김/정밀도':>32}" for n in PARTS))
     for r in res["rows"]:
-        p = "-" if r["precision"] is None else f"{r['precision']:.3f}"
-        mark = "  <= 고름" if r is res["chosen"] or r == res["chosen"] else ""
-        print(f"  {r['sibling_check']:<8}{r['threshold']:>7}{r['verb_free']:>6}{r['correct_auto']:>6}"
-              f"{r['wrong_auto']:>6}{r['handoff']:>6}{p:>8}{mark}")
+        label = "기준 없음" if r["gate"] == "off" else f"T{r['threshold']} H{r['verb_free']} 형제{r['sibling_check']}"
+        cells = ""
+        for n in PARTS:
+            t = r[n]["split"]
+            p = "-" if t["precision"] is None else f"{t['precision']:.3f}"
+            cells += f"{t['correct_auto']:>14}/{t['wrong_auto']}/{t['handoff']}/{p}"
+        mark = "  <= 고름" if r is res["chosen"] else ""
+        print(f"  {label:<22}{cells}{mark}")
 
 
 def main() -> None:

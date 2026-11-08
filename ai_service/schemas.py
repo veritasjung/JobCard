@@ -13,6 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 # --- /ai/decompose ---------------------------------------------------------
 
+# multi_action: 동작이 둘 이상(초안이 있을 수 있음) / negation: 부정이 든 문장(초안 없음 — 떼면 뜻이 뒤집힌다)
+SplitReason = Literal["multi_action", "negation"]
+
 class Keyword(BaseModel):
     term: str
     pos: Literal["noun", "verb", "adj", "other"] = "other"
@@ -26,6 +29,12 @@ class Step(BaseModel):
     symbol_query: list[str] = []
     action_type: ActionType = "other"
     safety_flags: list[str] = []
+    # 한 단계에 동작이 둘 이상인데 자동으로 나누지 않은 경우의 나누기 제안(step_split 참고).
+    # split_reason이 있으면 검토 화면이 "이 단계에 동작이 2개 있어요" 힌트를 띄운다. split_suggestion은
+    # 사업주가 고쳐 쓸 초안(단계 문장 목록)이고, 만들지 못했거나 부정 문장이면 None — 사업주가 직접 쓴다.
+    # 사업주가 확정하기 전에는 단계가 바뀌지 않는다.
+    split_suggestion: list[str] | None = None
+    split_reason: SplitReason | None = None
 
 
 class DecomposeContext(BaseModel):

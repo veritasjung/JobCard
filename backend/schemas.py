@@ -50,6 +50,8 @@ class TaskCreate(BaseModel):
 
 class StepUpdate(BaseModel):
     sentence: str | None = Field(default=None, max_length=500)
+    # true면 나누기 제안 힌트를 지운다(사업주가 "그대로 둘게요"를 고른 경우).
+    dismiss_split: bool = False
     symbol_url: str | None = Field(default=None, max_length=2000)
     # 검토 화면에서 AAC 후보를 직접 고른 경우 "LOCAL_AAC". 생략하면 기존처럼 fallback.
     symbol_source: Literal["LOCAL_AAC", "fallback"] | None = None
@@ -66,6 +68,21 @@ class StepCreate(BaseModel):
         if not v.strip():
             raise ValueError("문장을 입력해 주세요.")
         return v
+
+
+class StepSplit(BaseModel):
+    """검토 화면에서 사업주가 확정한 나누기. 이 단계를 sentences 순서대로 새 단계들로 바꾼다."""
+    sentences: list[str] = Field(min_length=2, max_length=10)
+
+    @field_validator("sentences")
+    @classmethod
+    def _clean(cls, v: list[str]) -> list[str]:
+        out = [s.strip() for s in v]
+        if any(not s for s in out):
+            raise ValueError("빈 단계 문장이 있습니다.")
+        if any(len(s) > 500 for s in out):
+            raise ValueError("단계 문장이 너무 깁니다.")
+        return out
 
 
 class StepReorder(BaseModel):
@@ -136,6 +153,9 @@ class StepOut(BaseModel):
     symbol_source: str
     needs_fallback: bool
     tts_audio_url: str | None
+    # 나누기 제안(검토 화면 전용 — 근로자 응답에서는 늘 None). 초안이 없어도 사유가 있으면 힌트를 띄운다.
+    split_suggestion: list[str] | None = None
+    split_reason: str | None = None
 
 
 class TaskOut(BaseModel):

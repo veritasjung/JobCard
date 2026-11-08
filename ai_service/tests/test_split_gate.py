@@ -1,6 +1,6 @@
 """나뉜 단계의 채택 기준(local_aac._split_step_gate) — 점수 하한·동사 일치·형제 단계 중복.
 
-규칙 분해기가 한 문장을 절 단위로 나눈 단계에만 걸린다. 판정(_decide_step)은 가짜로 바꿔 데이터와
+규칙 분해기(step_split)가 한 문장을 나눈 단계(자동 분할·제안 초안)에만 걸린다. 판정(_decide_step)은 가짜로 바꿔 데이터와
 상관없이 규칙만 본다. 마지막 테스트는 실제 데이터로 '나뉘지 않은 문장은 예전과 같다'를 확인한다.
 """
 import os
@@ -13,8 +13,8 @@ import pytest  # noqa: E402
 import local_aac  # noqa: E402
 import symbols  # noqa: E402
 
-RAW = "포터필터 빼서 물에 헹궈 주세요."
-STEP1, STEP2 = "포터필터를 빼세요", "포터필터를 물에 헹궈 주세요"
+RAW = "빈 상자는 접어서 분리수거함에 넣으세요."
+STEP1, STEP2 = "빈 상자는 접으세요.", "상자를 분리수거함에 넣으세요."
 
 
 def _decision(asset_id, score, margin=0.2):
@@ -33,7 +33,7 @@ def fake(monkeypatch):
     monkeypatch.setattr(local_aac, "_verb_agrees", lambda sentence, asset: agree.get(sentence, True))
     monkeypatch.setattr(local_aac, "_assets_by_id", lambda: {})
     monkeypatch.setattr(local_aac, "_same_picture", lambda a, b: False)
-    for k in ("AAC_SPLIT_MATCH_THRESHOLD", "AAC_SPLIT_VERB_FREE_SCORE", "AAC_SPLIT_SIBLING_CHECK"):
+    for k in ("AAC_SPLIT_MATCH_THRESHOLD", "AAC_SPLIT_VERB_FREE_SCORE", "AAC_SPLIT_SIBLING_CHECK", "AAC_SPLIT_GATE"):
         monkeypatch.delenv(k, raising=False)
     return table, agree
 
@@ -42,10 +42,17 @@ def _run(sentence, raw=RAW):
     return local_aac.search_for_step_detailed([], {"sentence": sentence, "raw_input": raw})
 
 
+def test_raw_input_is_split_into_the_two_steps():
+    import decompose
+    assert decompose.split_siblings(RAW, STEP1) == [STEP1, STEP2]
+    assert decompose.split_siblings(RAW, "상자를 분리수거함에 넣어 주세요.") is None  # 사업주가 고친 문장
+    assert decompose.split_siblings(RAW, RAW) is None
+
+
 def test_split_step_needs_higher_score(fake):
     table, _ = fake
-    table[STEP1], table[STEP2] = _decision("A", 0.25), _decision("B", 0.5)
-    assert _run(STEP1)["reason"] == "low_score"      # 0.25 < 0.26
+    table[STEP1], table[STEP2] = _decision("A", 0.29), _decision("B", 0.5)
+    assert _run(STEP1)["reason"] == "low_score"      # 0.29 < 0.30
     assert _run(STEP2)["reason"] == "accepted"
     # 나뉘지 않은 문장(원문이 없거나 묶음이 아님)은 예전 기준(0.215) 그대로다.
     assert _run(STEP1, raw="")["reason"] == "accepted"
@@ -77,7 +84,7 @@ def test_same_picture_with_equal_score_is_handed_off_on_both_steps(fake):
 
 def test_sibling_that_fails_its_own_gate_does_not_take_the_picture(fake):
     table, _ = fake
-    table[STEP1], table[STEP2] = _decision("A", 0.30), _decision("A", 0.20)
+    table[STEP1], table[STEP2] = _decision("A", 0.32), _decision("A", 0.20)
     assert _run(STEP1)["reason"] == "accepted"
 
 
@@ -97,3 +104,10 @@ def test_unsplit_sentence_is_unchanged_by_raw_input():
                                                          "raw_input": sentence})
     assert plain["reason"] == with_raw["reason"]
     assert (plain["match"] or {}).get("asset_id") == (with_raw["match"] or {}).get("asset_id")
+
+
+def test_gate_can_be_switched_off_for_evaluation(fake, monkeypatch):
+    table, _ = fake
+    table[STEP1], table[STEP2] = _decision("A", 0.25), _decision("B", 0.5)
+    monkeypatch.setenv("AAC_SPLIT_GATE", "off")
+    assert _run(STEP1)["reason"] == "accepted"

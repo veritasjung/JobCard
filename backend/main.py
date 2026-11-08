@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import mimetypes
 import os
@@ -83,6 +84,7 @@ from schemas import (
     PerformanceLogCreate,
     StepCreate,
     StepOut,
+    StepSplit,
     StepReorder,
     StepStat,
     StepSymbolCandidates,
@@ -256,7 +258,20 @@ def demo_credentials(db: Session = Depends(get_db)) -> dict:
     return {"employer": employer_out, "worker": worker_out}
 
 
-def _step_to_out(s: Step) -> StepOut:
+def _split_suggestion_out(raw: str | None) -> list[str] | None:
+    """저장된 나누기 초안(JSON 배열)을 목록으로. 깨졌거나 모양이 다르면 None(힌트는 사유로만 띄운다)."""
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(value, list) or len(value) < 2 or not all(isinstance(v, str) and v.strip() for v in value):
+        return None
+    return value
+
+
+def _step_to_out(s: Step, *, for_worker: bool = False) -> StepOut:
     # 사진·음성 URL은 저장하지 않고 응답 때마다 서명해 만든다(media.py). 만료되면 화면이 다시 조회해 새 URL을 받는다.
     # 레코드가 지워졌으면(GC) None — 그림 없음 / 브라우저 음성합성으로 대신한다.
     symbol_url = media.signed_url(s.symbol_media.id) if s.symbol_media is not None else s.symbol_url
@@ -266,6 +281,9 @@ def _step_to_out(s: Step) -> StepOut:
         action_type=s.action_type, symbol_url=symbol_url,
         symbol_source=s.symbol_source, needs_fallback=s.needs_fallback,
         tts_audio_url=tts_url,
+        # 나누기 제안은 사업주 검토용이다. 근로자 화면 응답에는 싣지 않는다.
+        split_suggestion=None if for_worker else _split_suggestion_out(s.split_suggestion),
+        split_reason=None if for_worker else s.split_reason,
     )
 
 
@@ -799,6 +817,9 @@ def _pick_symbol(
     return sym
 
 
+# AI 하네스가 주는 나누기 제안 사유(ai_service/schemas.SplitReason). 모르는 값은 버린다.
+_SPLIT_REASONS = frozenset({"multi_action", "negation"})
+
 # 직무 생성 시 동시에 준비할 단계 수. AI 서비스·TTS에 한꺼번에 몰리는 요청 수의 상한이기도 하다.
 _STEP_WORKERS = int(os.getenv("STEP_PREP_WORKERS", "8"))
 
@@ -884,9 +905,15 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
                 "action_type": action_type,
             },
         )
+        suggestion = step.get("split_suggestion")
+        reason = step.get("split_reason")
         return {
             "sentence": sentence,
             "action_type": action_type,
+            # 나누기 제안도 화면에 그대로 보이므로 별칭을 실명으로 되돌린다.
+            "split_suggestion": ([masker.unmask(str(t)) for t in suggestion]
+                                 if isinstance(suggestion, list) and len(suggestion) >= 2 else None),
+            "split_reason": reason if reason in _SPLIT_REASONS else None,
             "symbol_terms": masker.unmask_obj(symbol_terms),
             "sym": sym,
             # 파일만 만든다(상대 키). 소유 레코드는 아래 DB 단계에서 단계와 같은 트랜잭션으로 만든다.
@@ -930,6 +957,9 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db),
                 symbol_source=sym.get("source", "fallback"),
                 needs_fallback=sym.get("needs_fallback", True),
                 tts_media_id=_tts_media_id(db, user["sub"], p["tts"]),
+                split_suggestion=(json.dumps(p["split_suggestion"], ensure_ascii=False)
+                                  if p["split_suggestion"] else None),
+                split_reason=p["split_reason"],
             )
         )
 
@@ -986,22 +1016,72 @@ def add_step(task_id: str, payload: StepCreate, db: Session = Depends(get_db),
     task = _owned_task(task_id, user["sub"], db)
     sentence = payload.sentence.strip()
     action_type = payload.action_type or "other"
+    next_order = max((s.order_index for s in task.steps), default=0) + 1
+    _insert_step(db, task, user["sub"], _prepare_new_step(db, task, user["sub"], sentence, action_type),
+                 next_order)
+    db.commit()
+    db.refresh(task)
+    return _task_out(task)
+
+
+def _prepare_new_step(db: Session, task: Task, employer_id: str, sentence: str,
+                      action_type: str = "other") -> dict:
+    """사업주가 쓴 문장의 그림·음성을 준비한다(네트워크 호출만, DB는 건드리지 않는다).
+
+    직무 생성 때와 같은 맥락으로 검색해야 나중에 만든 단계만 다른 그림이 붙지 않는다.
+    검색어·맥락은 AI 하네스(→ 임베딩 API)로 가므로 근로자 실명을 별칭으로 바꿔 보낸다.
+    add_step·split_step이 함께 쓴다.
+    """
     terms = re.findall(r"[가-힣A-Za-z]+", sentence) or [sentence[:12]]
-    # 직무 생성 때와 같은 맥락으로 검색해야 나중에 추가한 단계만 다른 그림이 붙지 않는다.
-    # 검색어·맥락은 AI 하네스(→ 임베딩 API)로 가므로 근로자 실명을 별칭으로 바꿔 보낸다.
-    masker = employer_pseudonymizer(db, user["sub"])
+    masker = employer_pseudonymizer(db, employer_id)
     sym = _pick_symbol(masker.mask_obj(terms),
                        context=masker.mask_obj(_task_context(task, sentence, action_type)))
-    next_order = max((s.order_index for s in task.steps), default=0) + 1
-    db.add(Step(
-        task_id=task.id, order_index=next_order, sentence=sentence,
-        action_type=action_type,
+    return {"sentence": sentence, "action_type": action_type, "sym": sym,
+            "tts": synthesize_tts(sentence, employer_id)}
+
+
+def _insert_step(db: Session, task: Task, employer_id: str, prepared: dict, order_index: int) -> Step:
+    sym = prepared["sym"]
+    step = Step(
+        task_id=task.id, order_index=order_index, sentence=prepared["sentence"],
+        action_type=prepared["action_type"],
         symbol_url=sym.get("image_url"),
         symbol_source=sym.get("source", "fallback"),
         needs_fallback=sym.get("needs_fallback", True),
-        tts_media_id=_tts_media_id(db, user["sub"], synthesize_tts(sentence, user["sub"])),
-    ))
+        tts_media_id=_tts_media_id(db, employer_id, prepared["tts"]),
+    )
+    db.add(step)
+    return step
+
+
+@app.post("/api/tasks/{task_id}/steps/{step_id}/split", response_model=TaskOut)
+def split_step(task_id: str, step_id: str, payload: StepSplit, db: Session = Depends(get_db),
+               user: dict = Depends(require_employer)) -> TaskOut:
+    """검토 화면에서 사업주가 확정한 나누기 — 이 단계를 고친 문장들로 바꾼다(한 단계 = 그림 하나).
+
+    새 단계들은 원래 단계 자리에 순서대로 들어가고, 그림·음성은 단계 추가와 같은 방법으로 새로 만든다.
+    원래 단계의 수행 로그·사진·음성은 단계 삭제와 같은 방법으로 정리한다.
+    """
+    task = _owned_task(task_id, user["sub"], db)
+    step = db.get(Step, step_id)
+    if step is None or step.task_id != task_id:
+        raise HTTPException(status_code=404, detail="단계를 찾을 수 없습니다.")
+    position = step.order_index
+    action_type = step.action_type or "other"
+    # 네트워크 호출(그림·음성)을 먼저 끝낸다 — SQLite 쓰기 잠금을 오래 쥐지 않게(직무 생성과 같은 이유).
+    prepared = [_prepare_new_step(db, task, user["sub"], sentence, action_type)
+                for sentence in payload.sentences]
+    others = [s for s in task.steps if s.id != step.id]
+    db.execute(delete(PerformanceLog).where(PerformanceLog.step_id == step_id))
+    media_ids = _step_media_ids([step])
+    db.delete(step)
+    new_steps = [_insert_step(db, task, user["sub"], p, 0) for p in prepared]
+    ordered = ([s for s in others if s.order_index < position] + new_steps
+               + [s for s in others if s.order_index > position])
+    for i, s in enumerate(ordered, start=1):
+        s.order_index = i
     db.commit()
+    media.release(db, media_ids)
     db.refresh(task)
     return _task_out(task)
 
@@ -1098,7 +1178,14 @@ def update_step(task_id: str, step_id: str, payload: StepUpdate,
             # (예전에는 무조건 fallback으로 적어 어디서 온 그림인지 알 수 없었다.)
             step.symbol_source = payload.symbol_source or "fallback"
         step.needs_fallback = False
+    if payload.dismiss_split:
+        step.split_suggestion = None
+        step.split_reason = None
     if payload.sentence is not None:
+        if payload.sentence != step.sentence:
+            # 제안은 옛 문장을 나눈 것이다. 문장을 고치면 맞지 않으므로 비운다.
+            step.split_suggestion = None
+            step.split_reason = None
         step.sentence = payload.sentence
         if step.tts_media_id:
             released.append(step.tts_media_id)
@@ -1325,7 +1412,7 @@ def worker_today(db: Session = Depends(get_db),
             continue
         out.append(TodayCardOut(
             assignment_id=a.id, task_id=task.id, task_title=task.title,
-            steps=[_step_to_out(s) for s in task.steps],
+            steps=[_step_to_out(s, for_worker=True) for s in task.steps],
         ))
     return out
 
@@ -1358,7 +1445,7 @@ def worker_history(db: Session = Depends(get_db),
             assigned_date=(a.assigned_date + offset).date().isoformat(),
             status=a.status,
             steps=[
-                HistoryStepOut(**_step_to_out(s).model_dump(),
+                HistoryStepOut(**_step_to_out(s, for_worker=True).model_dump(),
                                completed=s.id in completed_step_ids)
                 for s in task.steps
             ],

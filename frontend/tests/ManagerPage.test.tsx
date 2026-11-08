@@ -10,6 +10,8 @@ const listWorkers = vi.fn();
 const createWorker = vi.fn();
 const publish = vi.fn();
 const assign = vi.fn();
+const splitStep = vi.fn();
+const updateStep = vi.fn();
 // 자동 채택 못 한(needs_fallback=true) 단계는 마운트 시 후보를 조회한다 — 목이 없으면 깨진다.
 const stepSymbolCandidates = vi.fn().mockResolvedValue({ step_id: "s1", reason: "no_candidate", candidates: [] });
 
@@ -23,7 +25,8 @@ vi.mock("../src/api", () => ({
     createWorker: (name: string, code?: string) => createWorker(name, code),
     publish: (id: string) => publish(id),
     assign: (id: string, workerIds: string[]) => assign(id, workerIds),
-    updateStep: vi.fn(),
+    updateStep: (t: string, s: string, patch: unknown) => updateStep(t, s, patch),
+    splitStep: (t: string, s: string, sentences: string[]) => splitStep(t, s, sentences),
   },
 }));
 
@@ -46,6 +49,8 @@ beforeEach(() => {
   listWorkers.mockReset();
   publish.mockReset();
   assign.mockReset();
+  splitStep.mockReset();
+  updateStep.mockReset();
   createTask.mockResolvedValue({ id: "task-1", title: "직무", status: "draft", steps: [baseStep] });
   listWorkers.mockResolvedValue([]);
 });
@@ -263,5 +268,88 @@ describe("ManagerPage — 근로자 특성 메모 대상", () => {
     await user.click(screen.getByRole("button", { name: "단계로 나누기" }));
     await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
     expect(createTask.mock.calls[1][1]).toMatchObject({ worker_id: "w1", worker_note: "그림 선호" });
+  });
+});
+
+describe("ManagerPage 나누기 힌트 (한 단계 = 그림 하나)", () => {
+  const multi = {
+    ...baseStep, id: "s2", order: 1, sentence: "출근하면 카드를 찍고 이름을 쓰세요",
+    split_suggestion: ["출근하면 카드를 찍으세요", "이름을 쓰세요"], split_reason: "multi_action",
+  };
+
+  it("동작이 둘인 단계에 힌트를 띄우고, 확정 전에는 아무것도 바꾸지 않는다", async () => {
+    const user = userEvent.setup();
+    createTask.mockResolvedValue({ id: "task-1", title: "직무", status: "draft", steps: [multi] });
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    expect(await screen.findByText("이 단계에 동작이 2개 있어요. 나누면 그림이 더 정확해져요.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "1단계 나눠 보기" }));
+    // 초안이 채워져 있고 고칠 수 있다
+    const first = screen.getByLabelText("1단계 나눈 문장 1") as HTMLInputElement;
+    const second = screen.getByLabelText("1단계 나눈 문장 2") as HTMLInputElement;
+    expect(first.value).toBe("출근하면 카드를 찍으세요");
+    expect(second.value).toBe("이름을 쓰세요");
+    expect(splitStep).not.toHaveBeenCalled();
+    expect(updateStep).not.toHaveBeenCalled();
+  });
+
+  it("고친 문장으로 '이렇게 나누기'를 누르면 splitStep으로 단계를 바꾼다", async () => {
+    const user = userEvent.setup();
+    createTask.mockResolvedValue({ id: "task-1", title: "직무", status: "draft", steps: [multi] });
+    splitStep.mockResolvedValue({
+      id: "task-1", title: "직무", status: "draft",
+      steps: [
+        { ...baseStep, id: "n1", order: 1, sentence: "출근하면 출입 카드를 찍으세요" },
+        { ...baseStep, id: "n2", order: 2, sentence: "이름을 쓰세요" },
+      ],
+    });
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    await user.click(await screen.findByRole("button", { name: "1단계 나눠 보기" }));
+    const first = screen.getByLabelText("1단계 나눈 문장 1");
+    await user.clear(first);
+    await user.type(first, "출근하면 출입 카드를 찍으세요");
+    await user.click(screen.getByRole("button", { name: "1단계 이렇게 나누기" }));
+    await waitFor(() => expect(splitStep).toHaveBeenCalledWith(
+      "task-1", "s2", ["출근하면 출입 카드를 찍으세요", "이름을 쓰세요"]));
+    expect(await screen.findByDisplayValue("출근하면 출입 카드를 찍으세요")).toBeInTheDocument();
+    expect(screen.getByLabelText("2단계 문장")).toHaveValue("이름을 쓰세요");
+    expect(screen.queryByText("이 단계에 동작이 2개 있어요. 나누면 그림이 더 정확해져요.")).not.toBeInTheDocument();
+  });
+
+  it("부정 문장은 초안 없이 원래 문장과 빈 칸을 주고, 두 칸을 채워야 나눌 수 있다", async () => {
+    const user = userEvent.setup();
+    createTask.mockResolvedValue({
+      id: "task-1", title: "직무", status: "draft",
+      steps: [{ ...baseStep, id: "s3", sentence: "장갑을 벗지 말고 칼을 닦으세요",
+                split_suggestion: null, split_reason: "negation" }],
+    });
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    expect(await screen.findByText(/'하지 말라'는 내용이 있어 자동으로 나누지 않았어요/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "1단계 나눠 보기" }));
+    expect(screen.getByLabelText("1단계 나눈 문장 1")).toHaveValue("장갑을 벗지 말고 칼을 닦으세요");
+    expect(screen.getByLabelText("1단계 나눈 문장 2")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "1단계 이렇게 나누기" })).toBeDisabled();
+  });
+
+  it("'그대로 둘게요'는 dismiss_split으로 힌트만 지운다", async () => {
+    const user = userEvent.setup();
+    createTask.mockResolvedValue({ id: "task-1", title: "직무", status: "draft", steps: [multi] });
+    updateStep.mockResolvedValue({ ...multi, split_suggestion: null, split_reason: null });
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    await user.click(await screen.findByRole("button", { name: "1단계 그대로 두기" }));
+    await waitFor(() => expect(updateStep).toHaveBeenCalledWith("task-1", "s2", { dismiss_split: true }));
+    await waitFor(() => expect(screen.queryByTestId("split-hint-1")).not.toBeInTheDocument());
+    expect(splitStep).not.toHaveBeenCalled();
+  });
+
+  it("힌트가 없는 단계에는 아무것도 띄우지 않는다", async () => {
+    const user = userEvent.setup();
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    await screen.findByText("사진 올리기");
+    expect(screen.queryByTestId("split-hint-1")).not.toBeInTheDocument();
   });
 });
