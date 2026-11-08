@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Plus, Scissors, X } from "lucide-react";
 import type { Step } from "../api";
 
@@ -10,6 +10,9 @@ import type { Step } from "../api";
  * 단계가 바뀐다 — 그 전에는 아무것도 바뀌지 않는다.
  * - multi_action: 초안 문장이 있으면 채워 두고, 없으면 원래 문장과 빈 칸을 준다.
  * - negation   : "~하지 말고"처럼 부정이 든 문장. 앞뒤를 떼면 뜻이 뒤집힐 수 있어 초안을 만들지 않았다.
+ * 동작 수는 초안 칸 수로 말한다. 초안이 없으면(규칙이 확신하지 못함) "여러 개 있는 것 같아요"로 낮춰 말한다 —
+ * 동작이 하나뿐인 문장에 힌트가 붙는 일도 있다.
+ * 키보드·화면 읽기 사용자를 위해 "나눠 보기"를 누르면 첫 칸으로 초점을 옮긴다.
  */
 export default function SplitHint({
   step,
@@ -29,11 +32,19 @@ export default function SplitHint({
   const [drafts, setDrafts] = useState<string[]>(initial);
   const negation = step.split_reason === "negation";
   const filled = drafts.map((d) => d.trim()).filter(Boolean);
+  const hasDraft = !!step.split_suggestion && step.split_suggestion.length >= 2;
+  const firstInput = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (open) firstInput.current?.focus();
+  }, [open]);
+  const headline = hasDraft
+    ? `이 단계에 동작이 ${step.split_suggestion!.length}개 있어요. 나누면 그림이 더 정확해져요.`
+    : "이 단계에 동작이 여러 개 있는 것 같아요. 나누면 그림이 더 정확해질 수 있어요.";
 
   return (
     <div className="mt-2 rounded-lg border border-sky-200 bg-sky-50 p-2" data-testid={`split-hint-${step.order}`}>
       <p className="break-keep text-[12px] font-semibold text-sky-900">
-        이 단계에 동작이 2개 있어요. 나누면 그림이 더 정확해져요.
+        {headline}
       </p>
       {negation && (
         <p className="mt-0.5 break-keep text-[11px] text-sky-800">
@@ -62,6 +73,7 @@ export default function SplitHint({
             <div key={i} className="flex items-center gap-1.5">
               <span className="w-10 shrink-0 text-[11px] font-semibold text-sky-900">{step.order}-{i + 1}</span>
               <input
+                ref={i === 0 ? firstInput : undefined}
                 className="w-full rounded border border-sky-300 bg-white px-2 py-1 text-sm"
                 value={d}
                 aria-label={`${step.order}단계 나눈 문장 ${i + 1}`}
@@ -91,7 +103,7 @@ export default function SplitHint({
               이렇게 나누기
             </button>
             <button type="button" onClick={() => { setOpen(false); setDrafts(initial); }}
-                    className="text-[11px] text-slate-500 hover:underline">
+                    className="text-[11px] text-slate-600 hover:underline">
               취소
             </button>
             {filled.length < 2 && (

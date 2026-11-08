@@ -18,8 +18,10 @@ LLM 없이 도는 규칙 분해 경로(decompose.plan_steps)를 잰다. GPT를 �
 (1) 자동 분할 — 새 분할기가 legacy(c64ffc3: 문장부호·순서 접속어·'-고,' 쉼표)보다 더 나눈 문장이 '자동 분할'이다.
     정밀도 = 자동 분할 문장 중 단계 수가 정답과 같은 비율. 재현율 = 정답이 여러 단계인 문장 중 자동 분할로 단계 수를
     맞춘 비율. 자동 분할로 만든 문장 전체를 함께 내 사람이 문법을 검토한다(--verbose).
-(2) 부정 뒤집힘 — 부정 표현(step_split.has_negation)이 든 조각을 자동으로 나눈 수. 정답셋과 아래 NEGATION_PROBES
-    (일반 부정 지시문 묶음 — 정답셋 문구가 아니다) 둘 다에서 센다. 0이어야 한다.
+(2) 위험 꼴 묶음(eval/split_probes.json, 사람 라벨) — 부정·사고/실수·남이 하는 일·꾸밈받는 대상·나열·조건·
+    보조 용언·방법·사건 꼴 문장. 갈래별 자동 분할 수와 위반(나뉘면 안 되는데 나뉨 / 나뉜 문장이 기대와 다름 /
+    초안이 있으면 안 되는데 있음). 부정 뒤집힘 = 사람이 'negation'으로 표시한 문장 중 자동으로 나뉜 수 — 분할기가
+    쓰는 has_negation과 독립이다. 정답셋의 has_negation 기준 수는 참고로만 낸다(분할기와 같은 함수라 독립이 아니다).
 (3) 제안 범위 — 정답이 여러 단계인데 자동으로 맞게 나누지 못한 문장 중 힌트(split_reason)가 붙은 비율, 초안 문장
     (split_suggestion)이 정답 단계 수와 같은 비율. 정답이 한 단계인 문장에 힌트가 붙은 수(헛힌트)도 센다.
 (4) 그림 정밀도 — local_aac(문장만 질의 = 규칙 폴백 경로, 임베딩 off, 직무는 문항의 job, 원문은 raw_input).
@@ -50,27 +52,53 @@ import step_split  # noqa: E402
 from eval.run_match_eval import _expand_accept, _group_index  # noqa: E402
 from local_aac import search_for_step_detailed  # noqa: E402
 
-# 일반 부정 지시문(정답셋과 무관하게 쓴 묶음). 어느 것도 자동으로 나뉘면 안 된다.
-NEGATION_PROBES = (
-    "버리지 말고 모아 두세요.",
-    "상자를 열지 말고 창고에 옮기세요.",
-    "장갑을 벗지 말고 칼을 닦으세요.",
-    "물을 틀면 안 되고 걸레로 닦으세요.",
-    "손님 물건은 만지지 말고 직원을 부르세요.",
-    "뜨거운 컵은 맨손으로 잡지 않고 쟁반에 올려요.",
-    "냉동고 문을 열어 두면 안 돼요.",
-    "기계를 끄지 않고 청소하면 안 돼요.",
-    "약품을 섞지 말고 따로 보관하세요.",
-    "상자를 접고 테이프는 버리지 마세요.",
-    "바닥이 젖었으면 걷지 말고 기다리세요.",
-    "음식을 담고 뚜껑은 닫지 마세요.",
-    "포장을 뜯지 않고 선반에 올려요.",
-    "빈 병을 씻고 절대 깨지 마세요.",
-    "카드를 받아서 함부로 접지 마세요.",
-    "전원을 안 끄고 필터를 갈면 위험해요.",
-    "봉투를 못 묶었으면 버리지 마세요.",
-    "의자를 밀고 테이블은 옮기지 마세요.",
-)
+# 위험 꼴 묶음(사람 라벨 — eval/split_probes.json). 정답셋 문장이 아니고, 라벨은 분할기 코드를 쓰지 않고 붙였다.
+PROBES_PATH = Path(__file__).with_name("split_probes.json")
+
+
+def load_probes(path: Path = PROBES_PATH) -> list[dict]:
+    return json.loads(path.read_text(encoding="utf-8"))["probes"]
+
+
+def evaluate_probes(probes: list[dict]) -> dict:
+    """위험 꼴 묶음 채점. 갈래(label)별 자동 분할 수와 위반 목록.
+
+    위반: auto=never인데 자동으로 나뉨 / 자동으로 나뉘었는데 expect와 다름 / draft=none인데 제안 초안이 있음.
+    부정 뒤집힘은 사람 라벨 'negation' 문장 중 자동으로 나뉜 수다(분할기의 has_negation과 독립).
+    """
+    by_label: dict[str, dict] = {}
+    violations = []
+    for pr in probes:
+        sent = pr["sentence"]
+        plans = decompose.plan_steps(sent)
+        steps = _new_steps(plans)
+        auto = any(p.auto for p in plans)
+        drafts = [p.suggestion for p in plans if p.suggestion]
+        row = by_label.setdefault(pr["label"], {"n": 0, "auto": 0, "hinted": 0, "drafted": 0, "violations": 0})
+        row["n"] += 1
+        row["auto"] += int(auto)
+        row["hinted"] += int(any(p.reason for p in plans))
+        row["drafted"] += int(bool(drafts))
+        why = []
+        if auto and pr.get("auto") == "never":
+            why.append("auto")
+        if auto and pr.get("expect") is not None:
+            got = [x if x.endswith(".") else x + "." for x in steps]
+            if got != pr["expect"]:
+                why.append("expect")
+        if drafts and pr.get("draft") == "none":
+            why.append("draft")
+        if why:
+            row["violations"] += 1
+            violations.append({"label": pr["label"], "sentence": sent, "why": why, "steps": steps,
+                               "drafts": drafts})
+    return {
+        "n": len(probes), "by_label": by_label, "violations": violations,
+        "negation_auto": by_label.get("negation", {}).get("auto", 0),
+        "auto_sentences": [{"label": pr["label"], "sentence": pr["sentence"],
+                            "steps": _new_steps(decompose.plan_steps(pr["sentence"]))}
+                           for pr in probes if any(p.auto for p in decompose.plan_steps(pr["sentence"]))],
+    }
 
 
 # --- c64ffc3의 분할기(비교 기준선). 운영 코드에는 남기지 않는다. -------------------------
@@ -164,7 +192,7 @@ def _score_steps(texts: list[str], gold_steps: list[dict], job: str, raw: str, e
     return out
 
 
-def evaluate(gold: list[dict]) -> dict:
+def evaluate(gold: list[dict], probes: list[dict] | None = None) -> dict:
     id_to_group, group_to_ids = _group_index()
 
     def expand(ids):
@@ -230,18 +258,9 @@ def evaluate(gold: list[dict]) -> dict:
         "generated": [{"uid": r["uid"], "sentence": r["sentence"], "steps": r["new"]} for r in auto],
     }
 
-    # (2) 부정 뒤집힘
-    probe_flips = []
-    for text in NEGATION_PROBES:
-        plans = decompose.plan_steps(text)
-        if any(p.auto and step_split.has_negation(c) for p, c in zip(plans, decompose._split_steps(text))):
-            probe_flips.append({"sentence": text, "steps": _new_steps(plans)})
-    report["negation"] = {
-        "gold_negation_auto": sum(1 for r in items if r["negation_auto"]),
-        "probe_total": len(NEGATION_PROBES), "probe_auto_split": len(probe_flips), "probe_flips": probe_flips,
-        "probe_hinted": sum(1 for t in NEGATION_PROBES
-                            if any(p.reason == "negation" for p in decompose.plan_steps(t))),
-    }
+    # (2) 위험 꼴 묶음(사람 라벨)
+    report["probes"] = evaluate_probes(probes if probes is not None else load_probes())
+    report["probes"]["gold_negation_auto_regex"] = sum(1 for r in items if r["negation_auto"])
 
     # (3) 제안 범위
     # 정답이 여러 단계인데 새 분할기 단계 수가 틀린 문장(예전 쉼표 규칙으로 이미 맞게 나뉜 문장은 뺀다)
@@ -302,11 +321,15 @@ def print_report(report: dict, verbose: bool = False) -> None:
     for w in a["wrong"]:
         print(f"    단계 수 틀림 {w['gold_n']}->{len(w['new'])}: {w['sentence']}  =>  {' | '.join(w['new'])}")
 
-    n = report["negation"]
-    print(f"\n(2) 부정 뒤집힘: 정답셋 {n['gold_negation_auto']} / 부정 묶음 {n['probe_auto_split']}/{n['probe_total']}"
-          f" 자동 분할(힌트 'negation' {n['probe_hinted']})")
-    for f in n["probe_flips"]:
-        print(f"    !! {f['sentence']} => {' | '.join(f['steps'])}")
+    pr = report["probes"]
+    print(f"\n(2) 위험 꼴 묶음 {pr['n']}문장 — 부정 뒤집힘(사람 라벨) {pr['negation_auto']}"
+          f" / 위반 {len(pr['violations'])} (참고: 정답셋 has_negation 기준 {pr['gold_negation_auto_regex']})")
+    print(f"    {'갈래':<18}{'n':>4}{'자동':>6}{'힌트':>6}{'초안':>6}{'위반':>6}")
+    for label, row in pr["by_label"].items():
+        print(f"    {label:<18}{row['n']:>4}{row['auto']:>6}{row['hinted']:>6}{row['drafted']:>6}{row['violations']:>6}")
+    for v in pr["violations"]:
+        print(f"    !! [{v['label']}] {v['sentence']} ({','.join(v['why'])}) => {' | '.join(v['steps'])}"
+              f"  초안={v['drafts']}")
 
     s = report["suggestions"]
     print(f"\n(3) 제안: 단계 수를 못 맞춘 여러 단계 문장 {s['multi_not_auto']} 중 힌트 {s['hinted']} → 범위 {s['coverage']}"
@@ -329,6 +352,9 @@ def print_report(report: dict, verbose: bool = False) -> None:
     print(f"    {'legacy':<34}{_fmt(m['pipeline_legacy'])}")
 
     if verbose:
+        print("\n위험 꼴 묶음에서 자동으로 나뉜 문장(문법 검토용)")
+        for g in pr["auto_sentences"]:
+            print(f"  [{g['label']}] {g['sentence']}\n      => {' | '.join(g['steps'])}")
         print("\n자동 분할로 만든 문장(문법 검토용)")
         for g in a["generated"]:
             print(f"  {g['sentence']}\n      => {' | '.join(g['steps'])}")
@@ -449,6 +475,7 @@ def main() -> None:
     ap.add_argument("--json", help="결과 저장 경로")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--sweep", action="store_true", help="나뉜 단계 기준값을 dev 부분에서 훑고 고른다")
+    ap.add_argument("--probes", help="위험 꼴 묶음 파일(기본 eval/split_probes.json)")
     args = ap.parse_args()
     gold = json.loads(Path(args.gold).read_text(encoding="utf-8"))
     if args.sweep:
@@ -457,7 +484,7 @@ def main() -> None:
         if args.json:
             Path(args.json).write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
         return
-    report = evaluate(gold)
+    report = evaluate(gold, load_probes(Path(args.probes)) if args.probes else None)
     print_report(report, args.verbose)
     if args.json:
         Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -14,7 +14,7 @@ import local_aac  # noqa: E402
 import symbols  # noqa: E402
 
 RAW = "빈 상자는 접어서 분리수거함에 넣으세요."
-STEP1, STEP2 = "빈 상자는 접으세요.", "상자를 분리수거함에 넣으세요."
+STEP1, STEP2 = "빈 상자는 접으세요.", "빈 상자를 분리수거함에 넣으세요."
 
 
 def _decision(asset_id, score, margin=0.2):
@@ -51,8 +51,8 @@ def test_raw_input_is_split_into_the_two_steps():
 
 def test_split_step_needs_higher_score(fake):
     table, _ = fake
-    table[STEP1], table[STEP2] = _decision("A", 0.29), _decision("B", 0.5)
-    assert _run(STEP1)["reason"] == "low_score"      # 0.29 < 0.30
+    table[STEP1], table[STEP2] = _decision("A", 0.22), _decision("B", 0.5)
+    assert _run(STEP1)["reason"] == "low_score"      # 0.22 < 0.23
     assert _run(STEP2)["reason"] == "accepted"
     # 나뉘지 않은 문장(원문이 없거나 묶음이 아님)은 예전 기준(0.215) 그대로다.
     assert _run(STEP1, raw="")["reason"] == "accepted"
@@ -62,8 +62,17 @@ def test_split_step_picture_must_show_the_step_verb(fake):
     table, agree = fake
     table[STEP1], table[STEP2] = _decision("A", 0.35), _decision("B", 0.45)
     agree[STEP1] = agree[STEP2] = False
-    assert _run(STEP1)["reason"] == "verb_mismatch"  # 동사가 다르고 0.40 미만
-    assert _run(STEP2)["reason"] == "accepted"       # 동사가 달라도 0.40 이상이면 둔다
+    assert _run(STEP1)["reason"] == "verb_mismatch"
+    assert _run(STEP2)["reason"] == "verb_mismatch"  # 기본값은 점수가 높아도 예외 없음
+
+
+def test_verb_free_score_can_be_set_for_evaluation(fake, monkeypatch):
+    table, agree = fake
+    table[STEP1], table[STEP2] = _decision("A", 0.35), _decision("B", 0.45)
+    agree[STEP1] = agree[STEP2] = False
+    monkeypatch.setenv("AAC_SPLIT_VERB_FREE_SCORE", "0.40")
+    assert _run(STEP1)["reason"] == "verb_mismatch"  # 0.40 미만
+    assert _run(STEP2)["reason"] == "accepted"       # 0.40 이상이면 둔다
 
 
 def test_same_picture_goes_to_the_better_matching_step(fake):
@@ -84,7 +93,7 @@ def test_same_picture_with_equal_score_is_handed_off_on_both_steps(fake):
 
 def test_sibling_that_fails_its_own_gate_does_not_take_the_picture(fake):
     table, _ = fake
-    table[STEP1], table[STEP2] = _decision("A", 0.32), _decision("A", 0.20)
+    table[STEP1], table[STEP2] = _decision("A", 0.32), _decision("A", 0.22)
     assert _run(STEP1)["reason"] == "accepted"
 
 

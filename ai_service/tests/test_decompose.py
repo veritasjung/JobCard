@@ -118,7 +118,20 @@ def test_safe_two_action_sentence_becomes_two_steps_with_one_picture_each():
     steps = _steps("상자를 접어서 분리수거함에 넣으세요.")
     assert [s.sentence for s in steps] == ["상자를 접으세요", "상자를 분리수거함에 넣으세요"]
     assert [s.order for s in steps] == [1, 2]
-    assert all(s.split_suggestion is None and s.split_reason is None for s in steps)
+    # 기계가 고쳐 쓴 문장이라 검토 화면이 확인 표시를 띄우게 한다(초안은 없다)
+    assert all(s.split_suggestion is None and s.split_reason == "auto_split" for s in steps)
+
+
+def test_customer_action_gets_hint_without_draft():
+    steps = _steps("손님이 카드를 주고 나서 영수증을 드리세요.")
+    assert len(steps) == 1
+    assert steps[0].split_reason == "multi_action" and steps[0].split_suggestion is None
+
+
+def test_mishap_clause_is_one_step_without_hint():
+    steps = _steps("음료를 쏟아서 휴지로 닦으세요.")
+    assert [s.sentence for s in steps] == ["음료를 쏟아서 휴지로 닦으세요"]
+    assert steps[0].split_reason is None and steps[0].split_suggestion is None
 
 
 def test_unsafe_two_action_sentence_stays_one_step_with_suggestion():

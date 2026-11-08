@@ -287,6 +287,8 @@ describe("ManagerPage 나누기 힌트 (한 단계 = 그림 하나)", () => {
     // 초안이 채워져 있고 고칠 수 있다
     const first = screen.getByLabelText("1단계 나눈 문장 1") as HTMLInputElement;
     const second = screen.getByLabelText("1단계 나눈 문장 2") as HTMLInputElement;
+    // 키보드·화면 읽기 사용자를 위해 첫 칸으로 초점이 옮겨진다
+    expect(first).toHaveFocus();
     expect(first.value).toBe("출근하면 카드를 찍으세요");
     expect(second.value).toBe("이름을 쓰세요");
     expect(splitStep).not.toHaveBeenCalled();
@@ -315,6 +317,42 @@ describe("ManagerPage 나누기 힌트 (한 단계 = 그림 하나)", () => {
     expect(await screen.findByDisplayValue("출근하면 출입 카드를 찍으세요")).toBeInTheDocument();
     expect(screen.getByLabelText("2단계 문장")).toHaveValue("이름을 쓰세요");
     expect(screen.queryByText("이 단계에 동작이 2개 있어요. 나누면 그림이 더 정확해져요.")).not.toBeInTheDocument();
+    // 힌트가 사라지면 새 첫 단계의 문장 칸으로 초점을 옮긴다
+    await waitFor(() => expect(screen.getByLabelText("1단계 문장")).toHaveFocus());
+  });
+
+  it("초안이 없으면 동작 수를 단정하지 않고, 초안이 셋이면 3개라고 말한다", async () => {
+    const user = userEvent.setup();
+    createTask.mockResolvedValue({
+      id: "task-1", title: "직무", status: "draft",
+      steps: [
+        { ...baseStep, id: "a", order: 1, sentence: "사과를 크기별로 나눠 바구니에 담으세요",
+          split_suggestion: null, split_reason: "multi_action" },
+        { ...baseStep, id: "b", order: 2, sentence: "차 문을 열고 매트를 꺼내 털어요",
+          split_suggestion: ["차 문을 열어요", "매트를 꺼내요", "매트를 털어요"], split_reason: "multi_action" },
+      ],
+    });
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    expect(await screen.findByText("이 단계에 동작이 여러 개 있는 것 같아요. 나누면 그림이 더 정확해질 수 있어요."))
+      .toBeInTheDocument();
+    expect(screen.getByText("이 단계에 동작이 3개 있어요. 나누면 그림이 더 정확해져요.")).toBeInTheDocument();
+  });
+
+  it("AI가 자동으로 나눈 단계에는 확인 표시를 띄우고, '확인했어요'는 표시만 지운다", async () => {
+    const user = userEvent.setup();
+    const auto = { ...baseStep, id: "s9", order: 1, sentence: "상자를 접으세요", split_reason: "auto_split" };
+    createTask.mockResolvedValue({ id: "task-1", title: "직무", status: "draft", steps: [auto] });
+    updateStep.mockResolvedValue({ ...auto, split_reason: null });
+    render(<ManagerPage />);
+    await typeAndDecompose(user);
+    expect(await screen.findByText("AI가 나눈 문장이에요 — 확인해 주세요.")).toBeInTheDocument();
+    expect(screen.queryByTestId("split-hint-1")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "1단계 AI가 나눈 문장 확인" }));
+    await waitFor(() => expect(updateStep).toHaveBeenCalledWith("task-1", "s9", { dismiss_split: true }));
+    await waitFor(() => expect(screen.queryByTestId("auto-split-1")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText("1단계 문장")).toHaveFocus());
+    expect(splitStep).not.toHaveBeenCalled();
   });
 
   it("부정 문장은 초안 없이 원래 문장과 빈 칸을 주고, 두 칸을 채워야 나눌 수 있다", async () => {
@@ -342,6 +380,7 @@ describe("ManagerPage 나누기 힌트 (한 단계 = 그림 하나)", () => {
     await user.click(await screen.findByRole("button", { name: "1단계 그대로 두기" }));
     await waitFor(() => expect(updateStep).toHaveBeenCalledWith("task-1", "s2", { dismiss_split: true }));
     await waitFor(() => expect(screen.queryByTestId("split-hint-1")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText("1단계 문장")).toHaveFocus());
     expect(splitStep).not.toHaveBeenCalled();
   });
 

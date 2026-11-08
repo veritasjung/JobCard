@@ -2,38 +2,56 @@
 
 제품 원칙: 한 단계에는 그림이 하나다. 그래서 "박스를 접어서 분리수거함에 넣으세요"는 두 단계여야 한다.
 그런데 단계 문장은 발달장애 근로자가 읽는다. 틀린 문장·뜻이 뒤집힌 문장은 안 나눈 단계보다 훨씬 해롭다
-(지난 시도 c577ad1·eb51a87: "버리지 말고 모아 두세요" → "버리세요", "비가 와서" → "비가 오세요",
-"걸어서" → "거세요", "밥을 양치하세요", "엎어를 두세요"). 그래서 두 갈래로 나눈다.
+(1·2차 시도: "버리지 말고 모아 두세요" → "버리세요", "비가 와서" → "비가 오세요", "걸어서" → "거세요",
+"밥을 양치하세요", "엎어를 두세요". 3차 시도: "음료를 쏟아서 닦으세요" → "음료를 쏟으세요",
+"손님께서 카드를 내고 나서" → "손님께서 카드를 내세요", "깨진 컵을 주워서 버리세요" → "컵을 버리세요",
+"컵 접시 수저를 씻고" → "접시 수저를 …", "동전을 세고 장부에 적으세요" → "동전을 장부에 적으세요").
+그래서 두 갈래로 나눈다.
 
 A) 자동 분할 — 아래 조건을 **모두** 만족할 때만. 하나라도 어긋나면 한 단계로 둔다.
    1. 동작 경계가 연결 어미 `-고`(·`-고 나서`) / `-아서·-어서` / `-(으)ㄴ 다음에·후에·뒤에`다.
       연결 어미 없는 '-어'형("빵을 집어 봉투에 담아요")·`-며`·`-다가`·`-거나`는 자동으로 나누지 않는다.
-   2. 앞 절 동사·뒤 절 동사가 모두 사전(그림 원형) 낱말이고, 표 기반 활용기(conjugate)가 지시형을 확실히
-      만든다. 경계 어절은 활용기가 만든 꼴과 글자 그대로 같아야 하고(round trip), 분석기가 내는 원형이
-      하나뿐이어야 한다(들어서: 듣다/들다 → 나누지 않음).
-   3. 앞 절은 근로자가 하는 일이다 — 대상(-을/-를, 또는 대상을 받는 동사의 주제어 -은/-는)이 있고,
-      주어(-이/-가)가 없고(비가 와서·전화가 울리면), 조건·때 절(-면·-기 전에·-ㄹ 때)이 붙지 않았다.
-   4. 문장 어디에도 부정이 없다(-지 말다·-지 않다·안/못 + 동사·-면 안 되다·금지·절대).
-   5. 보조 용언 묶음(빼 두다·꺼내 오다·닦아 주다)·연속 동사(눌러 맞추다)가 앞 절 동사가 아니고, 앞 절이
-      방법·수단(눌러서 고정·잡고 당기다·밀고 가다·보고 꺼내다)이 아니다. 뒤 절이 '가다/오다'뿐이면
-      앞 절이 가는 방법일 수 있어 나누지 않는다.
-   6. 쉼표·따옴표가 없다(쉼표로 이은 대상 나열을 자르지 않는다).
-   7. `-아서·-어서`는 뒤 절에 제 대상(-을/-를)이 없을 때만 — 순차의 '-어서'는 같은 대상을 이어서 다룬다.
-      뒤 절에 다른 대상이 있으면 대개 방법이다("물을 뿌려서 흙먼지를 씻어내다").
-   8. 만든 문장마다 문법 자가 검사(_grammar_ok)를 통과한다. 하나라도 실패하면 나누지 않는다.
-   앞 절은 끝 어절만 '-(으)세요'로 바꾸고 나머지는 원문 그대로 둔다. 뒤 절은 원문 그대로 둔다.
-   대상 넘기기는 좁게만: 뒤 절에 대상이 없고, 앞 동사가 대상을 그대로 남기는 손질(접다·묶다·줍다 …)이고,
-   뒤 동사가 그 물건을 옮기거나 놓는 동작(넣다·담다·놓다 …)이고, 앞 대상이 깨끗한 명사일 때
-   "상자를 분리수거함에 넣으세요"처럼 명사 + 을/를만 붙인다. 모르면 붙이지 않는다.
+   2. 앞 절 동사가 **일부러 하는 일 동사 목록(DELIBERATE_ACTIONS)**에 있다. "사건·사고 동사가 아니면 된다"가
+      아니라 "근로자가 일부러 하는 손일로 확인된 동사만"이다. 쏟다·베다·깨다·떨어뜨리다 같은 사고 동사, 오다·울리다
+      같은 사건 동사, 먹다·드시다처럼 까닭으로 읽힐 수 있는 동사는 목록에 없다.
+   3. 앞 절·뒤 절 동사가 모두 사전(그림 원형) 낱말이고, 표 기반 활용기(conjugate)가 지시형을 확실히 만든다.
+      경계 어절은 활용기가 만든 꼴과 글자 그대로 같아야 하고(round trip), 분석기가 내는 원형이 하나뿐이어야 하며,
+      만든 지시형을 분석기로 다시 읽어도 같은 원형 하나로만 읽혀야 한다.
+   4. 앞 절은 근로자가 하는 일이다 — 대상(-을/-를, 또는 대상을 받는 동사의 주제어 -은/-는)이 있고, 근로자가 아닌
+      주어가 없다: -이/-가 주어, -께서, 사람 주제어(손님은·팀장님은·동료는), 대상이 따로 있는데 붙은 주제어
+      (그 주제어가 주어다), 앞 절 동사의 높임 '-시-'(드시고·고르시고). '잘못·실수로·깜빡' 같은 실수 부사도 없다.
+   5. 문장 어디에도 부정이 없다(-지 말다·-지 않다·안/못 + 동사·-면 안 되다·금지·절대).
+   6. 문장 어디에도 조건·때 절이 없다(-면·-기 전에·-ㄹ 때·때까지).
+   7. 보조 용언 묶음(빼 두다·갖다 두다·엎어 두다·꺼내 오다)·연속 동사(눌러 맞추다)가 앞 절 동사가 아니고, 앞 절이
+      방법·수단(눌러서 고정·잡고 당기다·밀고 가다·보고 꺼내다)이 아니다. 뒤 절이 '가다/오다'뿐이면 나누지 않는다.
+   8. 쉼표·따옴표가 없고, 대상이 나열이 아니다(와/과·이나/나·또는/혹은, 띄어 쓴 명사 둘 이상 "컵 접시 수저를").
+   9. `-아서·-어서`는 뒤 절에 제 대상(-을/-를)이 없을 때만 — 뒤 절에 다른 대상이 있으면 대개 방법이다.
+  10. 뒤 절이 대상 없이 혼자 서면 뜻이 비는 꼴("큰 봉투에 모아요")이 아니다 — 뒤 절에 제 대상이 있거나, 대상을
+      넘겼거나, 대상이 필요 없는 동사(이동·기다리기·앉기 …)이거나, '-는지' 절이 대상 자리에 있어야 한다.
+  11. 만든 문장마다 문법 자가 검사(_grammar_ok)를 통과한다. 하나라도 실패하면 나누지 않는다.
+   앞 절은 끝 어절만 지시형으로 바꾸고 나머지는 원문 그대로 둔다. 지시형은 원문 끝맺음에 맞춘다(…세요 → '-(으)세요',
+   …아요/어요 → '-아요/-어요'). ㄹ 어간은 ㄹ이 떨어진 꼴(써세요·거세요·빠세요·터세요)이 다른 동사로 읽히므로
+   '-어 주세요'(썰어 주세요·털어 주세요)로 쓴다(열다·만들다는 '여세요·만드세요'가 흔해 그대로). 뒤 절은 원문 그대로다.
+   대상 넘기기는 좁게만: 뒤 절에 대상이 없고, 앞 동사가 대상을 그대로 남기는 손질(접다·묶다·줍다 …)이고, 뒤 동사가
+   그 물건을 옮기거나 놓는 동작(넣다·담다·놓다 …)이고, 뒤 절에 조건이 없을 때. 넘기는 말은 대상 명사구 전체다 —
+   꾸밈말이 있으면 꾸밈말까지("깨진 컵을", "유통기한이 지난 우유를"). 명사구 경계가 불확실하면(꾸밈말 꼴이 아닌 말이
+   바로 앞에 있음, 사이에 다른 대상·주제어가 있음, 나열) 넘기지 않고, 그러면 10번에 걸려 나누지 않는다.
 
 B) 나누기 제안 — 자동으로 나누지 않은 단계에 동작이 둘 이상이면 단계는 그대로 두고 제안을 붙인다
    (Step.split_suggestion / split_reason). 사업주가 검토 화면에서 고쳐 확정해야만 바뀐다.
    - 부정 문장: 제안 문장을 만들지 않는다(reason="negation") — 사업주가 직접 쓴다.
+   - 근로자가 아닌 주어가 있거나 앞 절 동사가 일부러 하는 일 목록에 없으면 초안 없이 힌트만 준다 — 그대로 확정하면
+     손님에게 시키는 문장·실수를 시키는 문장이 나가기 때문이다.
    - 그 밖: 같은 활용기·같은 문법 검사로 초안을 만든다. 조건절은 그 절이 붙은 단계에 남긴다.
      초안을 못 만들면 문장 없이 힌트만 준다(reason="multi_action", suggestion=None).
+   - 사고·실수 앞 절("음료를 쏟아서 닦으세요", "상품을 잘못 넣고 다시 빼세요")은 동작으로 세지 않는다 — 시킬 일은
+     하나이고, 그림도 시킬 일(닦기·빼기)에 맞춘다.
 
-닫힌 목록(방법 동사·대상 넘기기 동사)은 문장이 아니라 동사의 뜻 갈래로 정한다 — 정답셋 문구를 예외로
-넣지 않는다. 측정은 eval/run_split_eval.py, 기록은 eval/README.md.
+자동으로 나눈 단계에는 decompose가 split_reason="auto_split"을 붙여 검토 화면이 "AI가 나눈 문장" 표시를 하게 한다.
+
+닫힌 목록(일 동사·방법 동사·대상 넘기기 동사·사고 동사·사람 명사)은 문장이 아니라 낱말의 뜻 갈래로 정한다 — 정답셋
+문구를 예외로 넣지 않는다. 측정은 eval/run_split_eval.py(정답셋 + eval/split_probes.json 사람 라벨 묶음), 기록은
+eval/README.md.
 """
 from __future__ import annotations
 
@@ -49,6 +67,50 @@ logger = logging.getLogger("ai_harness.step_split")
 
 # ---- 닫힌 목록 ---------------------------------------------------------------------------
 
+# 일부러 하는 일 동사 — 자동 분할·제안 초안의 앞 절은 이 목록 안의 동사만. 뜻 갈래별로 적는다.
+DELIBERATE_ACTIONS = frozenset({
+    # 집고 옮기고 놓기
+    "집다", "줍다", "꺼내다", "빼다", "넣다", "담다", "놓다", "내려놓다", "올리다", "올려놓다", "내리다",
+    "싣다", "옮기다", "쌓다", "모으다", "받다", "건네다", "꽂다", "끼우다", "걸다", "깔다", "채우다",
+    "비우다", "치우다", "정리하다", "정돈하다", "진열하다", "뽑다", "붙이다", "떼다", "바꾸다", "펼치다",
+    "감다", "두다", "버리다",
+    # 열고 닫기·켜고 끄기·묶고 풀기
+    "열다", "닫다", "잠그다", "켜다", "끄다", "덮다", "풀다", "묶다",
+    # 접고 펴기·싸기·자르기
+    "접다", "펴다", "개다", "싸다", "포장하다", "뜯다", "자르다", "썰다", "깎다",
+    # 씻고 닦기
+    "씻다", "헹구다", "닦다", "쓸다", "털다", "빨다", "짜다", "말리다", "소독하다", "청소하다",
+    # 입고 벗기
+    "입다", "벗다", "끼다", "신다", "두르다", "매다",
+    # 조리
+    "굽다", "데우다", "붓다", "섞다", "건지다",
+    # 세고 확인하고 기록하기
+    "세다", "확인하다", "적다", "찍다", "재다", "고르다", "나누다", "분리하다", "스캔하다",
+    # 뿌리고 바르기
+    "뿌리다", "바르다", "묻히다",
+    # 그 밖의 손일
+    "준비하다", "계산하다", "결제하다",
+})
+
+# 사고·실수 동사 — 앞 절이면 시킬 일이 아니라 일어난 일이다("음료를 쏟아서 닦으세요" → 시킬 일은 닦기 하나).
+# 동작으로 세지 않는다. 일부러 할 때도 있는 동사(깨다·찢다)는 여기 넣지 않는다 — 동작으로 세되
+# DELIBERATE_ACTIONS에 없어 자동 분할도 초안도 없이 힌트만 받는다.
+MISHAP_VERBS = frozenset({
+    "쏟다", "흘리다", "엎지르다", "떨어뜨리다", "떨어트리다", "깨뜨리다", "깨트리다", "베다", "데다", "다치다",
+    "놓치다", "잃어버리다", "잊어버리다", "부러뜨리다", "망가뜨리다", "넘어뜨리다", "부딪치다", "부딪히다",
+    "미끄러지다", "까먹다", "틀리다", "빠뜨리다", "태우다",
+})
+# 실수를 말하는 부사 — 이 말이 든 앞 절은 일어난 일이다("상품을 잘못 넣고 다시 빼세요").
+MISHAP_ADVERBS = frozenset({
+    "잘못", "잘못해서", "실수로", "깜빡", "깜박", "깜빡하고", "깜박하고", "모르고", "그만", "실수해서", "엉뚱하게",
+})
+
+# 근로자가 아닌 사람을 가리키는 명사(주제어·주어로 오면 앞 절은 그 사람이 하는 일이다). '-님'으로 끝나는 말은 모두.
+PERSON_NOUNS = frozenset({
+    "손님", "고객", "동료", "기사", "직원", "사장", "팀장", "반장", "점장", "매니저", "주방장", "선배", "후배",
+    "아이", "어린이", "사람", "친구", "배달원", "경비", "관리자", "담당자", "엄마", "아빠", "선생",
+})
+
 # 방법·수단 동사. '-고/-어서' 꼴로 뒤 동작의 방식·도구·자세·참고를 말할 때가 대부분이라 따로 보여 줄
 # 그림이 아니다("손잡이를 잡고 당기다", "카트를 밀어서 옮기다", "뚜껑을 돌려서 닫다", "조심해서 뜯다",
 # "주문서를 보고 꺼내다"). 이 동사가 앞 절이면 자동으로 나누지 않고, 동작 수에도 세지 않는다.
@@ -58,10 +120,9 @@ MANNER_VERBS = frozenset({
 })
 
 # 이동·왕래 동사. 뒤 절이 이것뿐이면 앞 절은 '들고/싣고 가는' 방법일 수 있다("바구니를 밀고 가세요").
-# 앞 절이 이동이면 대상이 없어 3번 조건에서 이미 빠진다.
 BARE_MOTION = frozenset({"가다", "오다", "다니다", "나가다", "나오다", "들어가다", "들어오다"})
 
-# 일어나는 일(상태 변화) 동사 — 지시가 아니다. 대개 주어(-이/-가)와 함께 와 3번 조건에서 빠지지만,
+# 일어나는 일(상태 변화) 동사 — 지시가 아니다. 대개 주어(-이/-가)와 함께 와 주어 검사에서 빠지지만,
 # 주어를 못 알아본 경우를 위해 동사로도 막는다.
 EVENT_VERBS = frozenset({
     "울리다", "끝나다", "나다", "비다", "차다", "멈추다", "떨어지다", "생기다", "도착하다", "흐르다",
@@ -69,29 +130,35 @@ EVENT_VERBS = frozenset({
 })
 
 # 대상을 그대로 남기는 손질 동사 — 손질한 그 물건을 다음 동작에서 옮기거나 놓는다
-# ("상자를 접어서 넣다", "봉투를 묶어서 빼다", "매트를 꺼내서 털다").
-# 비우다(비운 통이 아니라 내용물을 옮긴다)·착용 동사(입은 것은 몸에 남는다)·확인 동사(확인한 것을
-# 다루는지 모른다)·바르기 동사(재료가 아니라 바른 자리를 다룬다)는 넣지 않는다.
+# ("상자를 접어서 넣다", "봉투를 묶어서 빼다"). 비우다(비운 통이 아니라 내용물을 옮긴다)·착용 동사·확인 동사·
+# 바르기 동사는 넣지 않는다.
 CARRY_SOURCE = frozenset({
     "접다", "묶다", "줍다", "개다", "헹구다", "씻다", "받다", "집다", "꺼내다", "빼다", "모으다",
     "세다", "끼우다", "닦다", "포장하다", "자르다", "뽑다",
 })
-# 물건을 옮기거나 놓는 동사 — 앞 절에서 손질한 물건이 그대로 대상이 된다.
+# 물건을 옮기거나 놓는 동사 — 앞 절에서 손질한 물건이 그대로 대상이 된다. 기록 동사(적다)·털다·전달하다·
+# 정리하다는 넣지 않는다 — "동전을 세고 장부에 적으세요"에서 적는 것은 동전이 아니라 센 수다.
 CARRY_TARGET = frozenset({
     "넣다", "담다", "놓다", "내려놓다", "올리다", "올려놓다", "버리다", "모으다", "옮기다", "쌓다",
-    "걸다", "꽂다", "가져오다", "가져가다", "싣다", "털다", "깔다", "꺼내다", "빼다", "적다",
-    "전달하다", "건네다", "두다", "모아두다", "정리하다", "보관하다",
+    "걸다", "꽂다", "가져오다", "가져가다", "싣다", "깔다", "꺼내다", "빼다",
+    "건네다", "두다", "모아두다", "보관하다",
 })
 # 주제어(-은/-는)를 대상으로 보는 동사 — 대상을 받는 것이 분명한 손질 동사만.
 TOPIC_OBJECT_VERBS = CARRY_SOURCE | frozenset({"치우다", "버리다", "정리하다", "닫다", "열다"})
+# 대상 없이도 혼자 뜻이 서는 뒤 절 동사(조건 10).
+NO_OBJECT_OK = kv.MOTION_VERBS | frozenset({
+    "기다리다", "앉다", "서다", "쉬다", "눕다", "일하다", "퇴근하다", "출근하다", "인사하다",
+})
+# ㄹ 어간 중 ㄹ이 떨어진 지시형이 흔하고 다른 동사와 헷갈리지 않는 것(그 밖의 ㄹ 어간은 '-어 주세요').
+RIEUL_POLITE_OK = frozenset({"열다", "만들다"})
 
-# 대상으로 넘기면 뜻이 없는 의존 명사·수량 명사.
+# 대상으로 넘기면 뜻이 없는 의존 명사·수량 명사(꾸밈말 없이 홀로 올 때).
 _DEPENDENT_NOUNS = frozenset({
     "것", "거", "걸", "데", "수", "개", "장", "명", "번", "줄", "칸", "잔", "병", "통", "봉", "곳",
     "쪽", "위", "아래", "밑", "옆", "앞", "뒤", "안", "속", "밖", "사이", "끝",
 })
 
-# 조건·때를 나타내는 말(앞 절에 붙으면 자동으로 나누지 않는다).
+# 조건·때를 나타내는 말(문장 어디에 있든 자동으로 나누지 않는다).
 _TIME_WORDS = frozenset({"전에", "전", "때", "때는", "때에", "때도", "동안", "동안에", "까지", "때까지"})
 # '-(으)ㄴ 다음에/후에/뒤에'의 때 명사.
 _TEMPORAL_NOUNS = frozenset({"다음에", "후에", "뒤에", "다음", "후", "뒤", "다음엔", "후엔", "뒤엔"})
@@ -101,6 +168,17 @@ _I_ADVERBS = frozenset({
     "같이", "똑같이", "깨끗이", "많이", "높이", "깊이", "반듯이", "따뜻이", "일일이", "틈틈이",
     "곳곳이", "낱낱이", "겹겹이", "가까이", "길이", "없이", "빈틈없이", "끊임없이", "가지런히",
 })
+# 대상 명사 앞에 와도 명사를 꾸미지 않는 부사(절 맨 앞에서 건너뛴다).
+_LEAD_ADVERBS = frozenset({
+    "먼저", "다시", "바로", "꼭", "잘", "같이", "모두", "전부", "하나씩", "한꺼번에", "천천히", "조심히",
+    "깨끗이", "이제", "그다음", "그리고",
+})
+# 자리·때 주제어(-에는·-에서는) — 주어도 대상도 아니다.
+_LOCATIVE_TOPICS = ("에는", "에서는", "로는", "으로는", "까지는", "때는", "에게는", "한테는")
+# 까닭 연결 어미(-니까·-으니·-므로·-는데) — 조건처럼 다룬다(앞 절을 떼면 까닭이 명령이 된다).
+_REASON_ENDINGS = ("니까", "으니", "우니", "하니", "므로", "는데", "은데")
+# 장소·도구 조사(대상 명사 바로 앞의 이 말은 꾸밈말이 아니라 동사에 걸린다: "냉장고에서 우유를").
+_LOC_ENDINGS = ("에서", "에게", "한테", "께", "에", "으로", "로")
 
 # 부정. 문장 어디에 있든 자동으로 나누지 않는다(앞 절을 떼면 "버리세요"처럼 뜻이 뒤집힌다).
 _NEGATION_RE = re.compile(
@@ -108,6 +186,8 @@ _NEGATION_RE = re.compile(
 )
 _NEGATION_ADVERBS = ("안", "못")
 _QUOTE_CHARS = "\"'“”‘’「」『』"
+# 앞 절 동사의 높임 '-시-'(손님께서 고르시고 / 다 드신 후에) — 근로자가 아니라 높일 사람이 하는 일이다.
+_HONORIFIC_RE = re.compile(r"(?:시고|시고서|셔서|시어서|신)$")
 
 # 형용사 어간(깨끗하고·빠르고) — 동작이 아니다.
 _ADJ_STEMS = frozenset({
@@ -148,10 +228,15 @@ def _noun_vocab() -> frozenset[str]:
         return frozenset()
 
 
+def _final_of(word: str) -> int:
+    """마지막 글자의 받침 번호(없으면 0, 한글이 아니면 -1)."""
+    parts = kv._split(word[-1]) if word else None
+    return parts[2] if parts is not None else -1
+
+
 def _has_final(word: str) -> bool:
     """마지막 글자에 받침이 있는가."""
-    parts = kv._split(word[-1]) if word else None
-    return parts is not None and parts[2] != 0
+    return _final_of(word) > 0
 
 
 def _josa(noun: str) -> str:
@@ -163,6 +248,11 @@ def _is_adjective(lemma: str) -> bool:
     if stem.endswith("하"):
         stem = stem[:-1]
     return stem in _ADJ_STEMS
+
+
+def _is_person(noun: str) -> bool:
+    """근로자가 아닌 사람 명사인가(손님·팀장님·택배 기사·동료)."""
+    return noun.endswith("님") or any(noun == p or noun.endswith(p) for p in PERSON_NOUNS)
 
 
 def has_negation(text: str, analyzer: kv.Analyzer | None = None) -> bool:
@@ -248,9 +338,22 @@ class _Sentence:
                 and not self.is_verb_word(j) and re.fullmatch(r"[가-힣]+", w) is not None)
 
     def is_topic(self, j: int) -> bool:
+        """주제어(-은/-는) 명사인가. 자리·때 말(점심시간에는·창고에서는)과, 명사가 아닌데 바로 뒤에 명사가 오는
+        꾸밈말 꼴(작은 상자를·젖은 수건을 — 분석기 사전에 없는 형용사)은 주제어가 아니다."""
         w = self.words[j]
-        return (len(w) >= 2 and w.endswith(("은", "는")) and not self.quoted[j]
-                and not self.is_verb_word(j) and re.fullmatch(r"[가-힣]+", w) is not None)
+        if not (len(w) >= 2 and w.endswith(("은", "는")) and not self.quoted[j]
+                and not self.is_verb_word(j) and re.fullmatch(r"[가-힣]+", w) is not None):
+            return False
+        if w.endswith(_LOCATIVE_TOPICS):
+            return False
+        noun = w[:-1]
+        if noun in _noun_vocab() or _is_person(noun):
+            return True
+        nxt = j + 1
+        if nxt < len(self.words) and not self.is_verb_word(nxt) and (
+                self.words[nxt] in _noun_vocab() or self.words[nxt].endswith(("을", "를", "은", "는", "이", "가"))):
+            return False
+        return True
 
     def is_subject(self, j: int) -> bool:
         """조사 '-이/-가'가 붙은 명사인가. 받침에 맞는 조사만 본다(컵이 / 바구니가)."""
@@ -267,6 +370,18 @@ class _Sentence:
         if w.endswith("가"):
             return not _has_final(stem)
         return False
+
+    def _after_bare(self, i: int) -> bool:
+        """i 어절 바로 앞이 '-어' 꼴(엎어·빼·꺼내) 또는 '갖다/가져다'인가 — 그러면 i의 두다·놓다·주다·오다는
+        보조 용언이다("엎어 두고", "갖다 두고"). 사전에 없는 동사의 '-어' 꼴은 겉모양으로 본다."""
+        j = i - 1
+        if j < 0 or self.quoted[j]:
+            return False
+        w = self.words[j]
+        if w in kv._CARRY_WORDS or any(q.kind == kv.BARE for q in self.own[j]):
+            return True
+        return (not self.parses[j] and not self.own[j]
+                and re.search(r"(?:어|아|여|워|와|해|봐|줘|놔|둬|려|겨|켜|쳐|혀|펴|껴)$", w) is not None)
 
     def _serial_next(self, end: int) -> bool:
         """'-어'형 바로 뒤가 사전 동사의 할 일 어절인가(연속 동사). '유통기한'처럼 'X하다' 폴백으로만
@@ -303,7 +418,8 @@ class _Sentence:
                     i = end + 1
                     continue
                 if self.words[i] in kv._CARRY_WORDS and end + 1 < n and self.parses[end + 1]:
-                    i = end + 1   # "갖다 놓으세요"의 '갖다'는 뒤 동작에 딸린 말
+                    pending_serial = True   # "갖다 놓으세요"의 '갖다'는 뒤 동작에 딸린 말 — 뒤 동작은 묶음이다
+                    i = end + 1
                     continue
                 if kind == kv.BARE and self._serial_next(end):
                     pending_serial = True   # "눌러 맞추세요" — 다음 동사와 한 동작
@@ -316,7 +432,8 @@ class _Sentence:
                     pending_serial = True
                     end = self.group_end(i + 1)
                     kind = self.kind.get(i + 1, kind)
-                compound = pending_serial or end != i or any(p.aux for p in self.parses[i])
+                compound = (pending_serial or end != i or any(p.aux for p in self.parses[i])
+                            or (bool(lemmas & kv._AUX_OR_PASSIVE) and self._after_bare(i)))
                 pending_serial = False
                 act = _Action(head=i, end=end, stop=end, lemmas=lemmas, compound=compound)
                 act.manner = bool(lemmas & MANNER_VERBS)
@@ -363,11 +480,63 @@ class _Sentence:
     def clause_has_event_subject(self, lo: int, hi: int) -> bool:
         """[lo, hi)에 주어(-이/-가)가 있는가. 조건절·관형절("전화가 울리면", "손님이 입어 본 옷")의
         주어는 그 절 것이라 세지 않는다 — 마지막 비서술 동사 어절 뒤부터 본다."""
+        start = self._main_start(lo, hi)
+        return any(self.is_subject(j) for j in range(start, hi))
+
+    def _main_start(self, lo: int, hi: int) -> int:
+        """[lo, hi)에서 조건절·관형절이 끝난 뒤(마지막 비서술 동사 어절 다음) 위치."""
         start = lo
         for j in range(lo, hi):
             if self.parses[j] and self.kind.get(j) not in kv.MAIN_KINDS:
                 start = j + 1
-        return any(self.is_subject(j) for j in range(start, hi))
+        return start
+
+    def clause_other_subject(self, lo: int, act: _Action) -> bool:
+        """앞 절 동작을 근로자가 아닌 사람이 하는가(모듈 설명 A-4).
+
+        -이/-가 주어, -께서, 사람 주어(손님이), 사람 주제어(손님은·팀장님은), 대상이 따로 있는데 붙은 주제어
+        (주제어가 주어다: "동료는 상자를 열고"), 앞 절 동사의 높임 '-시-'(고르시고·드신 후에)."""
+        hi = act.head
+        start = self._main_start(lo, hi)
+        # 사전에 없는 관형형(지난·깨진)은 분석기가 못 읽어 _main_start가 관형절을 못 건너뛴다. 대상 명사 바로 앞이
+        # 관형형 꼴(받침 ㄴ·ㄹ)이면 그 앞의 사람 아닌 주어는 관형절 주어로 본다("유통기한이 지난 우유를").
+        obj = self.clause_object(start, hi)
+        rel_end = obj - 1 if obj is not None and obj - 1 >= start and _final_of(self.words[obj - 1]) in (4, 8)             and not self.is_object(obj - 1) and not self.is_topic(obj - 1) else start
+        for j in range(start, hi):
+            if self.is_subject(j) and not (j < rel_end and not _is_person(self.words[j][:-1])):
+                return True
+        for j in range(lo, hi):
+            w = self.words[j]
+            if self.quoted[j] or self.is_verb_word(j):
+                continue
+            if w.endswith("께서"):
+                return True
+            if j >= start and w.endswith(("이", "가")) and len(w) >= 2 and _is_person(w[:-1]):
+                return True
+        topic = self.clause_topic(start, hi)
+        if topic is not None:
+            if _is_person(self.words[topic][:-1]) or self.clause_object(start, hi) is not None:
+                return True
+        for k in range(act.head, act.end + 1):
+            w = self.words[k]
+            if _HONORIFIC_RE.search(w):
+                own_forms = set()
+                for lm in act.lemmas:
+                    f = conjugate.conjugate(lm)
+                    if f is not None:
+                        own_forms |= {f.go, f.go + "서", f.adnominal, *f.seo(), *f.a}
+                if w not in own_forms:
+                    return True
+        return False
+
+    def clause_mishap(self, lo: int, hi: int) -> bool:
+        """[lo, hi]에 실수 부사(잘못·실수로·깜빡)가 있는가."""
+        return any(self.words[j] in MISHAP_ADVERBS for j in range(lo, min(hi + 1, len(self.words))))
+
+    def clause_has_embedded_question(self, lo: int, hi: int) -> bool:
+        """[lo, hi)에 '-는지/-은지' 절이 있는가("잠겼는지 확인하세요" — 대상 자리를 채운다)."""
+        return any(w.endswith("지") and len(w) >= 2 and _final_of(w[:-1]) == 4
+                   for w in self.words[lo:hi])
 
     def clause_object(self, lo: int, hi: int) -> int | None:
         """[lo, hi)에서 대상(-을/-를) 어절 번호(마지막 것)."""
@@ -385,8 +554,14 @@ class _Sentence:
         return found
 
     def clause_has_condition(self, lo: int, hi: int) -> bool:
+        """[lo, hi)에 조건·때·까닭 절이 있는가. 사전에 없는 동사의 '-(으)면'(녹으면)·'-(으)니까'(미끄러우니)는
+        겉모양으로 본다 — 명사(라면·화면)는 그림 명사 사전에 있으면 뺀다."""
         for j in range(lo, hi):
             if self.kind.get(j) == kv.COND or self.words[j] in _TIME_WORDS:
+                return True
+            w = self.words[j]
+            if (not self.quoted[j] and w not in _noun_vocab() and len(w) >= 2
+                    and ((w.endswith("면") and not w.endswith("면서")) or w.endswith(_REASON_ENDINGS))):
                 return True
             if self.kind.get(j) == kv.EXCL and j + 1 < len(self.words) and self.words[j + 1] in _TIME_WORDS:
                 return True
@@ -396,21 +571,74 @@ class _Sentence:
 # ---- 활용 -----------------------------------------------------------------------------------
 
 def _certain_lemma(s: _Sentence, act: _Action) -> str | None:
-    """경계 어절의 원형 — 분석기 후보가 하나이고, 사전에 있고, 활용이 확실할 때만."""
+    """경계 어절의 원형 — 분석기 후보가 하나이고, 사전에 있고, 활용표가 있을 때만."""
     if len(act.lemmas) != 1:
         return None
     lemma = next(iter(act.lemmas))
     if lemma not in s.an.lemmas or _is_adjective(lemma) or lemma in kv._LIGHT_VERBS:
         return None
-    forms = conjugate.conjugate(lemma)
-    if forms is None or forms.polite is None:
+    if conjugate.conjugate(lemma) is None:
         return None
     return lemma
 
 
-def _rewrite_boundary(s: _Sentence, act: _Action) -> str | None:
+def _style(s: _Sentence) -> str | None:
+    """원문 끝맺음: '…세요' → "seyo", 그 밖의 '…요'(담아요·올려 두어요) → "yo". 다른 끝맺음은 나누지 않는다."""
+    last = s.words[-1] if s.words else ""
+    if last.endswith("세요"):
+        return "seyo"
+    if last.endswith("요"):
+        return "yo"
+    return None
+
+
+def imperative(lemma: str, style: str) -> str | None:
+    """원형의 지시형(앞 절 끝 어절을 바꿀 말). 확실하지 않으면 None.
+
+    seyo: '-(으)세요'. ㄹ 어간은 ㄹ이 떨어진 꼴(써세요·거세요·빠세요·터세요)이 다른 동사로 읽혀 '-어 주세요'로 쓴다.
+    yo:   '-아요/-어요'. '…세요'로 끝나 높임 지시형처럼 보이는 꼴(세다 → 세요)과 '놔요'는 풀어 쓴 꼴을 고른다.
+    """
+    forms = conjugate.conjugate(lemma)
+    if forms is None:
+        return None
+    rieul = _final_of(lemma[:-1]) == 8
+    if style == "seyo":
+        if rieul and lemma not in RIEUL_POLITE_OK:
+            return f"{forms.a[0]} 주세요"
+        return forms.polite
+    if style == "yo":
+        stem = lemma[:-1]
+        for a in forms.a:
+            word = a + "요"
+            # 세요(세다)·개요(개다)처럼 한 음절 어간이 그대로 '-요'에 붙으면 다른 말로 읽힌다 → 풀어 쓴 꼴(세어요·개어요)
+            if word.endswith("세요") or a.endswith("놔") or (len(stem) == 1 and a == stem and len(forms.a) > 1):
+                continue
+            return word
+    return None
+
+
+def _reads_as(phrase: str, lemma: str, an: kv.Analyzer) -> bool:
+    """만든 지시형을 분석기로 다시 읽어도 그 원형 하나로만 읽히는가('-어 주세요'는 앞 어절을 본다)."""
+    words = phrase.split()
+    word = words[0]
+    if len(words) == 2:
+        if conjugate.is_homograph_a_form(word):
+            return False
+    lemmas = {q.lemma for q in an.analyze_word(word)}
+    if lemma not in lemmas:
+        return False
+    # 다른 읽기가 ㄹ 탈락 읽기뿐이면 괜찮다(끄세요: 끄다 / 끌다). 활용기는 그런 ㄹ 어간의 '-세요'를 만들지 않고
+    # (Forms.polite=None) 이 겉모양을 받침 없는 동사의 것으로 정해 두었다.
+    for other in lemmas - {lemma}:
+        forms = conjugate.conjugate(other)
+        if _final_of(lemma[:-1]) == 8 or forms is None or _final_of(other[:-1]) != 8 or forms.polite is not None:
+            return False
+    return True
+
+
+def _rewrite_boundary(s: _Sentence, act: _Action, style: str | None) -> str | None:
     """경계 어절(연결형)을 지시형으로 바꾼 것. 겉모양이 활용기와 글자 그대로 같아야 한다."""
-    if act.compound:
+    if act.compound or style is None:
         return None
     lemma = _certain_lemma(s, act)
     if lemma is None:
@@ -431,7 +659,10 @@ def _rewrite_boundary(s: _Sentence, act: _Action) -> str | None:
         ok = False
     if not ok:
         return None
-    return forms.polite   # None이면(ㄹ 탈락형이 다른 동사와 겹침) 나누지 않는다
+    imp = imperative(lemma, style)
+    if imp is None or not _reads_as(imp, lemma, s.an):
+        return None
+    return imp
 
 
 # ---- 문법 자가 검사 -------------------------------------------------------------------------
@@ -439,13 +670,14 @@ def _rewrite_boundary(s: _Sentence, act: _Action) -> str | None:
 _PARTICLES = ("을", "를", "이", "가", "은", "는", "에", "로", "의", "도")
 
 
-def _grammar_ok(sentence: str, an: kv.Analyzer) -> bool:
+def _grammar_ok(sentence: str, an: kv.Analyzer, carried: bool = False) -> bool:
     """만든 단계 문장의 겉모양 검사. 하나라도 어긋나면 그 문장을 쓰지 않는다.
 
     - 두 어절 이상이고 마침표로 끝난다.
     - 마지막 어절이 '-요'·'-십시오'로 끝나는 종결 서술어로 분석된다.
     - 마지막 어절 말고는 이어지는 동작(연결형 -고/-어서, 어미 없는 -어)이 남지 않았다.
     - 동사 활용형에 조사가 붙은 어절이 없다("엎어를", "접고를").
+    - 대상을 넘겨 붙인 문장(carried)에는 조건·때 꼴이 없다("아이스크림을 녹으면 버리세요").
     """
     if not sentence.endswith(".") or "  " in sentence:
         return False
@@ -461,11 +693,15 @@ def _grammar_ok(sentence: str, an: kv.Analyzer) -> bool:
     if not any(q.kind == kv.FINAL for q in an.analyze_word(last)):
         return False
     for i, p in parsed:
+        if carried and (p.kind == kv.COND or words[i] in _TIME_WORDS):
+            return False
         if i < last_idx and p.kind in (kv.CONN, kv.BARE):
             # 연속 동사·보조 용언 앞 '-어'형은 괜찮다(바로 뒤가 동사).
             if p.kind == kv.BARE and i + 1 <= last_idx and an.analyze_word(words[i + 1]):
                 continue
             return False
+    if carried and any(w in _TIME_WORDS for w in words):
+        return False
     for w in words:
         if an.analyze_word(w) or not w.endswith(_PARTICLES) or len(w) < 2:
             continue
@@ -475,9 +711,11 @@ def _grammar_ok(sentence: str, an: kv.Analyzer) -> bool:
     return True
 
 
-# ---- 나누기 ------------------------------------------------------------------------------------
+# ---- 대상 명사구 ------------------------------------------------------------------------------
 
-_COORD_ENDINGS = ("와", "과", "랑", "이랑", "하고", "및")
+# 나열 표시: '컵과', '컵이나', '컵이든지' / 낱말 '또는·혹은·및'
+_COORD_ENDINGS = ("와", "과", "랑", "이랑", "하고", "및", "이나", "나", "든지", "이든지", "거나")
+_COORD_WORDS = frozenset({"또는", "혹은", "및", "아니면"})
 
 
 def _object_word(s: _Sentence, lo: int, hi: int, lemma: str | None) -> int | None:
@@ -485,6 +723,8 @@ def _object_word(s: _Sentence, lo: int, hi: int, lemma: str | None) -> int | Non
     j = s.clause_object(lo, hi)
     if j is None and lemma in TOPIC_OBJECT_VERBS:
         j = s.clause_topic(lo, hi)
+        if j is not None and _is_person(s.words[j][:-1]):
+            return None
     return j
 
 
@@ -493,55 +733,99 @@ def _gap(s: _Sentence, j: int) -> str:
     return s.text[s.matches[j - 1].end():s.matches[j].start()]
 
 
-def _coordinated(s: _Sentence, j: int, lo: int) -> bool:
-    """대상이 나열인가 — '와/과'로 이음("숟가락과 젓가락은", "고무장갑과 앞치마를") 또는 쉼표("컵, 접시, 수저를")."""
+def _bare_noun(s: _Sentence, k: int) -> bool:
+    return s.words[k] in _noun_vocab() and not s.is_verb_word(k) and not s.quoted[k]
+
+
+def _is_list(s: _Sentence, j: int, lo: int) -> bool:
+    """대상이 나열인가 — '와/과·이나/나·든지'로 이음, '또는·혹은·및', 쉼표, 띄어 쓴 그림 명사 둘 이상("컵 접시 수저를")."""
     if j - 1 < lo:
         return False
     if any(c in _gap(s, j) for c in ",，·"):
         return True
-    return s.words[j - 1].endswith(_COORD_ENDINGS) and not s.is_verb_word(j - 1)
+    prev = s.words[j - 1]
+    if prev in _COORD_WORDS:
+        return True
+    if prev.endswith(_COORD_ENDINGS) and not s.is_verb_word(j - 1):
+        return True
+    if j - 2 >= lo:
+        if s.words[j - 2] in _COORD_WORDS:
+            return True
+        if _bare_noun(s, j - 1) and _bare_noun(s, j - 2):
+            return True
+        p2 = s.words[j - 2]
+        if p2.endswith(_COORD_ENDINGS) and not s.is_verb_word(j - 2) and _bare_noun(s, j - 1):
+            return True
+    return False
 
 
-def _noun_phrase(s: _Sentence, j: int, lo: int) -> str | None:
-    """대상 어절에서 조사를 뗀 명사(앞 어절이 그림 명사면 함께: "테이프 심"). 깨끗하지 않으면 None."""
+def _object_np(s: _Sentence, j: int, lo: int) -> str | None:
+    """대상 어절의 명사구(조사를 뗀 것). 꾸밈말이 있으면 꾸밈말까지 통째로. 경계가 불확실하면 None.
+
+    - 대상이 절 맨 앞(앞 부사만 있음)이거나 바로 앞말이 장소·도구 말("냉장고에서 우유를")이면 명사만.
+    - 바로 앞말이 꾸밈말 꼴(받침 ㄴ·ㄹ: 깨진·남은·지난·다 쓴)이거나 그림 명사(테이프 심)이면 절 앞(앞 부사 뒤)부터
+      명사까지 전부("유통기한이 지난 우유", "다 쓴 테이프 심"). 사이에 다른 대상·주제어·쉼표·따옴표가 있으면 None.
+    - 나열("컵 접시 수저를", "컵이나 접시를")이면 None.
+    """
     noun = s.words[j][:-1]
-    if (not noun or noun in _DEPENDENT_NOUNS or re.fullmatch(r"[가-힣]+", noun) is None
-            or s.an.analyze_word(noun) or _coordinated(s, j, lo)):
+    if not noun or re.fullmatch(r"[가-힣]+", noun) is None or s.an.analyze_word(noun):
         return None
-    if (j - 1 >= lo and _gap(s, j) == " " and s.words[j - 1] in _noun_vocab()
-            and not s.is_verb_word(j - 1)):
-        noun = f"{s.words[j - 1]} {noun}"
-    return noun
+    if _is_list(s, j, lo):
+        return None
+    start = lo
+    while start < j and s.words[start] in _LEAD_ADVERBS:
+        start += 1
+    prev = s.words[j - 1] if j - 1 >= start else None
+    if prev is None or (prev.endswith(_LOC_ENDINGS) and not s.is_verb_word(j - 1)) or prev in _LEAD_ADVERBS:
+        return None if noun in _DEPENDENT_NOUNS else noun
+    if not (_final_of(prev) in (4, 8) or _bare_noun(s, j - 1)):
+        return None
+    for k in range(start, j):
+        if s.quoted[k] or (k > start and any(c in _gap(s, k) for c in ",，·")):
+            return None
+        if s.is_object(k) or s.is_topic(k):
+            return None
+    return s.text[s.matches[start].start():s.matches[j].start()] + noun
+
+
+def _own_object(s: _Sentence, lo: int, hi: int) -> bool:
+    """[lo, hi)에 제 대상(-을/-를·주제어·-도/-만)이 있는가."""
+    return (s.clause_object(lo, hi) is not None or s.clause_topic(lo, hi) is not None
+            or any(s.words[j].endswith(("도", "만")) and not s.is_verb_word(j) for j in range(lo, hi)))
 
 
 def _carries(s: _Sentence, acts: list[_Action]) -> list[str | None]:
-    """절마다 앞에 붙일 대상("상자를"). 좁은 조건(모듈 설명 A)을 모두 만족할 때만, 아니면 None.
+    """절마다 앞에 붙일 대상("깨진 컵을"). 좁은 조건(모듈 설명 A)을 모두 만족할 때만, 아니면 None.
 
-    뒤 절에 제 대상(-을/-를·주제어·-도/-만)이 없고, 경계가 -고/-어서이고, 앞 동사가 대상을 그대로 남기는
-    손질(CARRY_SOURCE)이고, 뒤 동사가 그 물건을 옮기거나 놓는 동작(CARRY_TARGET)일 때만 붙인다.
+    뒤 절에 제 대상이 없고, 경계가 -고/-어서이고, 앞 동사가 대상을 그대로 남기는 손질(CARRY_SOURCE)이고,
+    뒤 동사가 그 물건을 옮기거나 놓는 동작(CARRY_TARGET)이고, 뒤 절에 조건·때 꼴이 없고, 앞 대상의 명사구 경계가
+    확실할 때만 붙인다.
     """
     out: list[str | None] = [None] * len(acts)
     lo = 0
-    prev_noun: str | None = None
+    prev_np: str | None = None
     for k, act in enumerate(acts):
         if k > 0:
             prev = acts[k - 1]
             src = next(iter(prev.lemmas)) if len(prev.lemmas) == 1 else None
-            own_obj = (s.clause_object(lo, act.head) is not None or s.clause_topic(lo, act.head) is not None
-                       or any(s.words[j].endswith(("도", "만")) and not s.is_verb_word(j)
-                              for j in range(lo, act.head)))
-            if (prev_noun and not own_obj and prev.boundary in ("go", "seo") and src in CARRY_SOURCE
-                    and act.lemmas & CARRY_TARGET):
-                out[k] = f"{prev_noun}{_josa(prev_noun)}"
+            if (prev_np and not _own_object(s, lo, act.head) and prev.boundary in ("go", "seo")
+                    and src in CARRY_SOURCE and act.lemmas & CARRY_TARGET
+                    and not s.clause_has_condition(lo, act.stop + 1)):
+                out[k] = f"{prev_np}{_josa(prev_np)}"
         lemma = next(iter(act.lemmas)) if len(act.lemmas) == 1 else None
         j = _object_word(s, lo, act.head, lemma)
-        prev_noun = _noun_phrase(s, j, lo) if j is not None else (out[k][:-1] if out[k] else None)
+        prev_np = _object_np(s, j, lo) if j is not None else (out[k][:-1] if out[k] else None)
         lo = act.stop + 1
     return out
 
 
+# ---- 나누기 ------------------------------------------------------------------------------------
+
 def _build(s: _Sentence, acts: list[_Action]) -> list[str] | None:
     """동작 경계마다 앞 절을 지시형으로 바꿔 단계 문장 목록을 만든다. 하나라도 못 만들면 None."""
+    style = _style(s)
+    if style is None:
+        return None
     pieces: list[str] = []
     carries = _carries(s, acts)
     lo = 0
@@ -549,15 +833,15 @@ def _build(s: _Sentence, acts: list[_Action]) -> list[str] | None:
         if k == len(acts) - 1:
             text = s.text[s.matches[lo].start():].strip().rstrip(".!?。 ")
         else:
-            polite = _rewrite_boundary(s, act)
-            if polite is None:
+            imp = _rewrite_boundary(s, act, style)
+            if imp is None:
                 return None
             head_text = s.text[s.matches[lo].start():s.matches[act.end].start()]
-            text = (head_text + polite).strip()
+            text = (head_text + imp).strip()
         if carries[k]:
             text = f"{carries[k]} {text}"
         sentence = text + "."
-        if not _grammar_ok(sentence, s.an):
+        if not _grammar_ok(sentence, s.an, carried=bool(carries[k])):
             return None
         pieces.append(sentence)
         lo = act.stop + 1
@@ -570,6 +854,20 @@ def _next_lemma_ok(s: _Sentence, act: _Action) -> bool:
                and conjugate.conjugate(lm) is not None for lm in act.lemmas)
 
 
+def _first_verb_blockers(s: _Sentence, acts: list[_Action]) -> list[str]:
+    """앞 절(마지막 동작이 아닌 절)마다: 근로자가 아닌 주어, 일부러 하는 일 목록 밖의 동사.
+    자동 분할도 초안도 막는다(그대로 확정하면 손님에게 시키거나 실수를 시키는 문장이 된다)."""
+    why: list[str] = []
+    lo = 0
+    for act in acts[:-1]:
+        if s.clause_other_subject(lo, act):
+            why.append("other_subject")
+        if not act.lemmas or not act.lemmas <= DELIBERATE_ACTIONS:
+            why.append("not_deliberate")
+        lo = act.stop + 1
+    return why
+
+
 def _auto_blockers(s: _Sentence, acts: list[_Action]) -> list[str]:
     """자동 분할을 막는 이유(없으면 빈 목록). 모듈 설명 A의 조건."""
     why: list[str] = []
@@ -577,6 +875,11 @@ def _auto_blockers(s: _Sentence, acts: list[_Action]) -> list[str]:
         why.append("comma")
     if any(c in s.text for c in _QUOTE_CHARS):
         why.append("quote")
+    if _style(s) is None:
+        why.append("style")
+    if s.clause_has_condition(0, len(s.words)):
+        why.append("condition")
+    why += _first_verb_blockers(s, acts)
     carries = _carries(s, acts)
     lo = 0
     for k, act in enumerate(acts[:-1]):
@@ -597,17 +900,18 @@ def _auto_blockers(s: _Sentence, acts: list[_Action]) -> list[str]:
             why.append("uncertain_next_lemma")
         elif nxt.lemmas <= BARE_MOTION:
             why.append("next_is_motion")
-        if s.clause_has_condition(lo, act.head):
-            why.append("condition")
-        if s.clause_has_event_subject(lo, act.head):
-            why.append("subject")
+        if s.clause_mishap(lo, act.stop):
+            why.append("mishap")
         j = _object_word(s, lo, act.head, lemma)
-        if j is None and not carries[k]:
+        if j is None:
             why.append("no_object")
-        if j is not None and _coordinated(s, j, lo):
-            why.append("coordinated_object")
+        elif _is_list(s, j, lo):
+            why.append("list_object")
         if act.boundary == "seo" and s.clause_object(nlo, nxt.head) is not None:
             why.append("seo_new_object")
+        if (not carries[k + 1] and not _own_object(s, nlo, nxt.head) and not (nxt.lemmas & NO_OBJECT_OK)
+                and not s.clause_has_embedded_question(nlo, nxt.head)):
+            why.append("next_missing_object")
         lo = nlo
     return why
 
@@ -626,7 +930,7 @@ def split_clause(text: str) -> SplitOutcome:
     if has_negation(original, an):
         return SplitOutcome(steps=[original], suggestion=None, reason="negation", actions=len(acts),
                             why_not=["negation"])
-    # 세지 않은 동작(방법·사건)이 사이에 있으면 절 경계가 어긋나므로 문장을 만들지 않는다(힌트만).
+    # 세지 않은 동작(방법·사건·사고)이 사이에 있으면 절 경계가 어긋나므로 문장을 만들지 않는다(힌트만).
     if len(all_acts) != len(acts):
         return SplitOutcome(steps=[original], suggestion=None, reason="multi_action", actions=len(acts),
                             why_not=["uncounted_action"])
@@ -634,19 +938,25 @@ def split_clause(text: str) -> SplitOutcome:
     pieces = _build(s, all_acts)
     if not why and pieces:
         return SplitOutcome(steps=pieces, auto=True, actions=len(acts))
-    return SplitOutcome(steps=[original], suggestion=pieces, reason="multi_action", actions=len(acts),
+    draft_why = _first_verb_blockers(s, all_acts)
+    suggestion = pieces if pieces and not draft_why else None
+    return SplitOutcome(steps=[original], suggestion=suggestion, reason="multi_action", actions=len(acts),
                         why_not=why or ["grammar"])
 
 
 def _counted(s: _Sentence, acts: list[_Action]) -> list[_Action]:
-    """동작 수에 세는 것만. 빼는 것: 방법·수단 앞 절, 일어나는 일(사건 동사, 주어 있고 대상 없는 앞 절)."""
+    """동작 수에 세는 것만. 빼는 것: 방법·수단 앞 절, 일어나는 일(사건 동사, 주어 있고 대상 없는 앞 절),
+    사고·실수 앞 절(사고 동사, 실수 부사가 든 절 — "음료를 쏟아서 닦으세요"의 시킬 일은 닦기 하나다)."""
     out = []
     lo = 0
     for act in acts:
-        skip = (act.boundary is not None and act.manner) or bool(act.lemmas and act.lemmas <= EVENT_VERBS)
-        if (not skip and act.boundary is not None and s.clause_has_event_subject(lo, act.head)
-                and s.clause_object(lo, act.head) is None and s.clause_topic(lo, act.head) is None):
-            skip = True
+        skip = bool(act.lemmas and act.lemmas <= EVENT_VERBS)
+        if act.boundary is not None:
+            if act.manner or bool(act.lemmas & MISHAP_VERBS) or s.clause_mishap(lo, act.stop):
+                skip = True
+            elif (s.clause_has_event_subject(lo, act.head)
+                  and s.clause_object(lo, act.head) is None and s.clause_topic(lo, act.head) is None):
+                skip = True
         if not skip:
             out.append(act)
         lo = act.stop + 1

@@ -6,6 +6,7 @@ import { accessCodeText } from "../workerCodes";
 import { mergeStepMedia, useMediaRefresh } from "../media";
 import { cn } from "../cn";
 import SplitHint from "../components/SplitHint";
+import AutoSplitNote from "../components/AutoSplitNote";
 
 const SAMPLE =
   "예: 택배 상자를 크기별로 분류하고, 큰 상자는 A구역으로 옮겨주세요. 그리고 5개씩 쌓아주세요. 마지막에 수량을 확인하세요.";
@@ -184,13 +185,26 @@ export default function ManagerPage() {
     });
   }
 
+  // 나누기·닫기 뒤에 초점을 옮길 단계 번호. 힌트가 사라지면 초점을 둘 곳이 없어 키보드·화면 읽기 사용자가
+  // 자리를 잃는다 — 그 단계(나눴으면 새 첫 단계)의 문장 칸으로 옮긴다.
+  const focusOrder = useRef<number | null>(null);
+  useEffect(() => {
+    if (focusOrder.current === null) return;
+    const el = document.querySelector<HTMLInputElement>(`input[aria-label="${focusOrder.current}단계 문장"]`);
+    focusOrder.current = null;
+    el?.focus();
+  }, [task]);
+
   // 나누기 힌트: 사업주가 고친 문장들로 이 단계를 바꾼다(한 단계 = 그림 하나). 서버가 새 단계마다 그림·음성을 붙인다.
   async function handleSplitStep(stepId: string, sentences: string[]) {
     if (!task) return;
     setBusy(true);
     setError(null);
+    const order = task.steps.find((s) => s.id === stepId)?.order ?? null;
     try {
-      setTask(await api.splitStep(task.id, stepId, sentences));
+      const next = await api.splitStep(task.id, stepId, sentences);
+      focusOrder.current = order;
+      setTask(next);
       unconfirmStep(stepId);
       setStepCandidates((prev) => {
         const next = { ...prev };
@@ -209,6 +223,7 @@ export default function ManagerPage() {
     setError(null);
     try {
       const updated = await api.updateStep(task.id, stepId, { dismiss_split: true });
+      focusOrder.current = updated.order;
       setTask({ ...task, steps: task.steps.map((s) => (s.id === stepId ? updated : s)) });
     } catch (e) {
       setError(e instanceof Error ? e.message : "힌트를 닫지 못했습니다.");
@@ -658,8 +673,14 @@ export default function ManagerPage() {
                     )}
                   </div>
 
+                  {/* AI가 자동으로 나눈 단계 — 기계가 고쳐 쓴 문장이라 확인을 부탁한다. 게시한 뒤에는 띄우지 않는다. */}
+                  {s.split_reason === "auto_split" && task.status !== "published" && (
+                    <AutoSplitNote step={s} busy={busy} onConfirm={() => handleDismissSplit(s.id)} />
+                  )}
+
                   {/* 한 단계에 동작이 둘 이상 — 나누기 제안(확정해야만 바뀐다). 게시한 뒤에는 띄우지 않는다. */}
-                  {s.split_reason && task.status !== "published" && (
+                  {(s.split_reason === "multi_action" || s.split_reason === "negation")
+                    && task.status !== "published" && (
                     <SplitHint
                       key={`${s.id}:${s.sentence}`}
                       step={s}

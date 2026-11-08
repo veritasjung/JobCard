@@ -48,11 +48,12 @@ export interface Step {
   tts_audio_url: string | null;
   /** 한 단계에 동작이 둘 이상일 때의 나누기 초안(검토 화면 전용, 근로자 응답에는 없다). */
   split_suggestion?: string[] | null;
-  /** 나누기 힌트 사유. 있으면 검토 화면이 힌트를 띄운다. negation이면 초안 없이 사업주가 직접 쓴다. */
+  /** 나누기 힌트 사유. multi_action·negation이면 검토 화면이 나누기 힌트를 띄운다(negation은 초안 없이 사업주가
+   *  직접 쓴다). auto_split이면 AI가 자동으로 나눈 단계라서 "AI가 나눈 문장 — 확인해 주세요" 표시를 띄운다. */
   split_reason?: SplitReason | null;
 }
 
-export type SplitReason = "multi_action" | "negation";
+export type SplitReason = "multi_action" | "negation" | "auto_split";
 
 export interface Task {
   id: string;

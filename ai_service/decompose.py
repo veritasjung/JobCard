@@ -178,7 +178,8 @@ def _rule_steps(text: str) -> list[tuple[str, list[str] | None, str | None]]:
     out: list[tuple[str, list[str] | None, str | None]] = []
     for plan in plan_steps(text):
         if plan.auto:
-            out.extend((_plain(piece), None, None) for piece in plan.steps)
+            # 기계가 고쳐 쓴 문장이라 검토 화면이 "AI가 나눈 문장 — 확인해 주세요"를 띄우게 표시한다.
+            out.extend((_plain(piece), None, "auto_split") for piece in plan.steps)
         else:
             draft = [_plain(p) for p in plan.suggestion] if plan.suggestion else None
             out.append((plan.steps[0], draft, plan.reason))

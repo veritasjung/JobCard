@@ -28,6 +28,9 @@ def _fake_decompose_with_suggestions(raw_input: str, context=None) -> dict:
             {"order": 4, "sentence": "상자를 옮기세요", "action_type": "move",
              "keywords": [{"term": "상자", "pos": "noun"}],
              "split_suggestion": ["하나뿐"], "split_reason": "엉뚱한 값"},
+            {"order": 5, "sentence": "상자를 접으세요", "action_type": "move",
+             "keywords": [{"term": "상자", "pos": "noun"}],
+             "split_suggestion": None, "split_reason": "auto_split"},
         ],
     }
 
@@ -48,6 +51,14 @@ def test_suggestions_are_stored_and_returned_to_the_employer(task):
     assert steps[2]["split_reason"] == "negation" and steps[2]["split_suggestion"] is None
     # 모르는 사유·한 문장짜리 초안은 버린다
     assert steps[3]["split_reason"] is None and steps[3]["split_suggestion"] is None
+    # 자동으로 나눈 단계 표시(초안 없음) — 검토 화면이 "AI가 나눈 문장"을 띄운다
+    assert steps[4]["split_reason"] == "auto_split" and steps[4]["split_suggestion"] is None
+
+
+def test_auto_split_mark_is_cleared_when_confirmed_or_edited(client, employer_token, task):
+    tid, sid = task["id"], task["steps"][4]["id"]
+    r = client.patch(f"/api/tasks/{tid}/steps/{sid}", json={"dismiss_split": True}, headers=auth(employer_token))
+    assert r.status_code == 200 and r.json()["split_reason"] is None
 
 
 def test_confirming_a_split_replaces_the_step_in_place(client, employer_token, task, monkeypatch):
@@ -67,8 +78,8 @@ def test_confirming_a_split_replaces_the_step_in_place(client, employer_token, t
     steps = r.json()["steps"]
     assert [s["sentence"] for s in steps] == [
         "바닥을 닦으세요", "출근하면 출입 카드를 찍으세요", "근무표에 이름을 쓰세요",
-        "장갑을 벗지 말고 칼을 닦으세요", "상자를 옮기세요"]
-    assert [s["order"] for s in steps] == [1, 2, 3, 4, 5]
+        "장갑을 벗지 말고 칼을 닦으세요", "상자를 옮기세요", "상자를 접으세요"]
+    assert [s["order"] for s in steps] == [1, 2, 3, 4, 5, 6]
     assert target["id"] not in {s["id"] for s in steps}
     # 새 단계마다 그림을 따로 찾는다(단계 추가와 같은 경로)
     assert searched == ["출근하면 출입 카드를 찍으세요", "근무표에 이름을 쓰세요"]
@@ -118,3 +129,53 @@ def test_worker_responses_do_not_carry_suggestions(client, employer_token, worke
     history = client.get("/api/worker/me/history", headers=auth(worker_token)).json()
     for card in history:
         assert all(s.get("split_reason") is None for s in card["steps"])
+
+
+def test_split_flow_end_to_end(client, employer_token, worker_token, monkeypatch):
+    """여러 동작 단계가 있는 직무 → 사업주가 나누기 확정 → 순서·그림·음성 → 게시 → 근로자 화면.
+
+    실제 백엔드 경로(직무 생성·나누기·게시·배정·근로자 오늘 카드)를 그대로 지난다. AI 하네스·TTS만 가짜다.
+    """
+    import hashlib
+
+    import tts as tts_mod
+
+    monkeypatch.setattr(ai_client, "decompose", _fake_decompose_with_suggestions)
+
+    def picture(keywords, context=None):
+        return {"symbols": [{"keyword": keywords[0] if keywords else "", "source": "LOCAL_AAC",
+                             "needs_fallback": False,
+                             "image_url": f"/api/aac/images/x/{hashlib.md5(context['sentence'].encode()).hexdigest()}.webp"}]}
+
+    def fake_tts(text, scope):
+        key = hashlib.md5(f"{scope}|{text}".encode("utf-8")).hexdigest() + ".mp3"
+        (tts_mod.get_tts_cache_dir() / key).write_bytes(text.encode("utf-8"))
+        return key
+
+    monkeypatch.setattr(ai_client, "map_symbols", picture)
+    monkeypatch.setattr(main, "synthesize_tts", fake_tts)
+    created = client.post("/api/tasks", json={"raw_input": "바닥을 닦고 …"}, headers=auth(employer_token))
+    assert created.status_code == 201, created.text
+    task = created.json()
+    target = task["steps"][1]
+    r = client.post(f"/api/tasks/{task['id']}/steps/{target['id']}/split",
+                    json={"sentences": ["출근하면 출입 카드를 찍으세요", "근무표에 이름을 쓰세요"]},
+                    headers=auth(employer_token))
+    assert r.status_code == 200, r.text
+    steps = r.json()["steps"]
+    assert [s["order"] for s in steps] == list(range(1, len(steps) + 1))
+    new = steps[1:3]
+    assert [s["sentence"] for s in new] == ["출근하면 출입 카드를 찍으세요", "근무표에 이름을 쓰세요"]
+    # 새 단계마다 그림과 음성이 따로 붙는다(한 단계 = 그림 하나)
+    assert all(s["symbol_url"] and s["tts_audio_url"] for s in new)
+    assert new[0]["symbol_url"] != new[1]["symbol_url"]
+    for s in new:
+        audio_path = s["tts_audio_url"].split("://", 1)[1].split("/", 1)[1]
+        assert client.get("/" + audio_path).content.decode("utf-8") == s["sentence"]
+
+    assert client.post(f"/api/tasks/{task['id']}/publish", headers=auth(employer_token)).status_code == 200
+    assert client.post(f"/api/tasks/{task['id']}/assignments", headers=auth(employer_token)).status_code == 200
+    today = client.get("/api/worker/me/today", headers=auth(worker_token)).json()
+    card = next(c for c in today if c["task_id"] == task["id"])
+    assert [s["sentence"] for s in card["steps"]] == [s["sentence"] for s in steps]
+    assert all(s.get("split_reason") is None and s.get("split_suggestion") is None for s in card["steps"])

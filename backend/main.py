@@ -818,7 +818,8 @@ def _pick_symbol(
 
 
 # AI 하네스가 주는 나누기 제안 사유(ai_service/schemas.SplitReason). 모르는 값은 버린다.
-_SPLIT_REASONS = frozenset({"multi_action", "negation"})
+# auto_split은 제안이 아니라 "AI가 나눈 문장" 표시다(초안 없음).
+_SPLIT_REASONS = frozenset({"multi_action", "negation", "auto_split"})
 
 # 직무 생성 시 동시에 준비할 단계 수. AI 서비스·TTS에 한꺼번에 몰리는 요청 수의 상한이기도 하다.
 _STEP_WORKERS = int(os.getenv("STEP_PREP_WORKERS", "8"))

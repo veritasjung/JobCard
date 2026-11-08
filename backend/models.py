@@ -151,6 +151,7 @@ class Step(Base):
     # (0006) 한 단계에 동작이 둘 이상인데 AI가 자동으로 나누지 않은 경우의 나누기 제안(ai_service/step_split.py).
     # split_reason이 있으면 검토 화면이 힌트를 띄운다("multi_action" | "negation"). split_suggestion은 초안 문장
     # 목록(JSON 배열 문자열)이고 없으면 NULL — 사업주가 직접 쓴다. 문장을 고치거나 나누기를 확정·거절하면 비운다.
+    # "auto_split"은 AI가 자동으로 나눈 단계라는 표시다(초안 없음) — 검토 화면이 "확인해 주세요"를 띄운다.
     split_suggestion: Mapped[str | None] = mapped_column(Text, nullable=True)
     split_reason: Mapped[str | None] = mapped_column(String, nullable=True)
 
