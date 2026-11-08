@@ -1337,6 +1337,7 @@ def decide(results: list[dict], embedding: bool = False, *,
     반환: {"match": dict|None, "reason": str, "candidates": list, "margin": float,
            "embedding": bool}
       reason — "accepted" | "no_candidate" | "low_score" | "low_margin" | "frame_mismatch"
+               (search_for_step_detailed는 나뉜 단계에 "verb_mismatch" | "sibling_picture"를 더 쓴다)
       margin — 묶음 밖 첫 경쟁자와의 절대 점수 차(경쟁자가 없으면 1위 점수)
 
     sentence/query를 주면 마지막에 대상 일치 게이트를 건다: 채택될 1순위 그림의 대상이
@@ -1398,6 +1399,15 @@ def search_for_step_detailed(keywords: list[str], context: dict | None = None,
     두 결과가 어긋날 수 있고 두 배 느리다.
     """
     ctx = dict(context or {})
+    decision = _decide_step(keywords, ctx, limit)
+    sentence = str(ctx.get("sentence") or "").strip()
+    siblings = _clause_siblings(ctx, sentence)
+    if siblings and decision["match"] is not None:
+        decision = _split_step_gate(decision, sentence, siblings, ctx)
+    return decision
+
+
+def _decide_step(keywords: list[str], ctx: dict, limit: int = 5) -> dict:
     query = step_query(keywords, ctx)
     results, used_embedding = _search(query, ctx, limit=limit)
     sentence = str(ctx.get("sentence") or "").strip()
@@ -1406,3 +1416,97 @@ def search_for_step_detailed(keywords: list[str], context: dict | None = None,
     # '빵을 진열대에 놓아요'가 진열 직무로 잡혀 카페 그림 '상품을 진열대에 놓는다'가 막혔다.
     job = _explicit_job(ctx) or infer_job(ctx) or infer_job(ctx, query)
     return decide(results, embedding=used_embedding, sentence=sentence, query=query, job=job)
+
+
+# ---- 나뉜 단계의 채택 기준(2026-11-08) -----------------------------------------------
+# 규칙 분해기가 한 문장을 절 단위로 나누면("포터필터 빼서 물에 헹궈" → "포터필터를 빼세요" /
+# "포터필터를 물에 헹궈 주세요") 단계 문장이 짧아져 낱말 겹침 점수가 흔들린다. 나누지 않은 원문을 한 번
+# 검색할 때보다 오답 채택이 늘었다(eval/README.md "단계 나누기" 절). 그래서 나뉜 단계에만 세 가지를 더 본다.
+#   1) 점수 하한을 올린다(AAC_SPLIT_MATCH_THRESHOLD, 기본 0.26).
+#   2) 단계는 동작 하나다 — 그림의 동사가 단계의 중심 동사(동의 동사 포함)와 다르면, 점수가 아주
+#      높지 않은 한(AAC_SPLIT_VERB_FREE_SCORE, 기본 0.40) 넘긴다("엘리베이터를 타요" → '버튼을 누른다').
+#   3) 같은 문장에서 나온 다른 단계가 같은 그림을 더 높은 점수로 골랐으면 넘긴다. 그림 하나는 동작
+#      하나에 붙는다 — 같은 그림이 두 단계에 붙으면 근로자가 두 단계를 구분할 수 없다. 점수가 같으면
+#      어느 단계 그림인지 근거가 없으므로 둘 다 넘긴다.
+# 값은 run_split_eval의 개발 부분(dev: 문항)에서만 골랐다. 임베딩 점수는 척도가 달라 1)·2)의 점수 기준은
+# 임베딩 없는 판정에만 쓰고, 임베딩 판정에는 동사 일치(예외 없이)와 3)만 건다 — 임베딩 경로는 재지 않았다.
+_SPLIT_REASON_VERB = "verb_mismatch"
+_SPLIT_REASON_SIBLING = "sibling_picture"
+
+
+def split_gate_settings() -> tuple[float, float]:
+    return (_env_float("AAC_SPLIT_MATCH_THRESHOLD", 0.26),
+            _env_float("AAC_SPLIT_VERB_FREE_SCORE", 0.40))
+
+
+def _sibling_check_on() -> bool:
+    """3) 형제 단계 중복 검사. 끄는 것은 eval/run_split_eval.py --sweep 비교용이다."""
+    return os.getenv("AAC_SPLIT_SIBLING_CHECK", "on").strip().lower() not in ("0", "off", "false")
+
+
+def _clause_siblings(ctx: dict, sentence: str) -> list[str] | None:
+    raw = str(ctx.get("raw_input") or "").strip()
+    if not raw or not sentence:
+        return None
+    try:
+        import decompose  # 순환 import를 피하려고 여기서 부른다(decompose는 local_aac를 늦게 부른다)
+        siblings = decompose.clause_siblings(raw, sentence)
+    except Exception as e:  # noqa: BLE001 - 분해기 문제로 그림 매칭이 멈추면 안 된다
+        logger.warning("단계 묶음을 못 찾아 나뉜 단계 기준을 건너뜁니다: %s", e)
+        return None
+    return siblings if siblings and len(siblings) >= 2 else None
+
+
+def _verb_agrees(sentence: str, asset: dict | None) -> bool:
+    """단계의 중심 동사(동의 동사 포함)가 그림의 동사 중에 있는가. 동사를 못 읽으면 따지지 않는다."""
+    if asset is None:
+        return True
+    heads = _QueryFeatures(sentence).match_head_lemmas
+    if not heads:
+        return True
+    return bool(heads & _expand_verb_synonyms(set(asset.get("_lemmas") or ())))
+
+
+def _gate_reason(decision: dict, sentence: str) -> str | None:
+    """1)·2) 기준. 통과하면 None, 아니면 넘김 사유."""
+    match = decision["match"]
+    threshold, verb_free = split_gate_settings()
+    embedding = bool(decision.get("embedding"))
+    if not embedding and match["score"] < threshold:
+        return "low_score"
+    if _verb_agrees(sentence, _assets_by_id().get(match["asset_id"])):
+        return None
+    if not embedding and match["score"] >= verb_free:
+        return None
+    return _SPLIT_REASON_VERB
+
+
+def _split_step_gate(decision: dict, sentence: str, siblings: list[str], ctx: dict) -> dict:
+    reason = _gate_reason(decision, sentence)
+    if reason is None:
+        match = decision["match"]
+        own_key = _step_key(sentence)
+        # 같은 묶음의 단계들을 같은 방식(문장만 질의)으로 판정해 같은 그림을 누가 가져가는지 본다.
+        own_ref = match["score"]
+        rivals = []
+        for other in siblings:
+            sub_ctx = {**ctx, "sentence": other}
+            sub = _decide_step([], sub_ctx)
+            if sub["match"] is None or _gate_reason(sub, other) is not None:
+                continue
+            same = (sub["match"]["asset_id"] == match["asset_id"] or _same_picture(sub["match"], match))
+            if _step_key(other) == own_key:
+                if same:
+                    own_ref = sub["match"]["score"]  # 비교는 같은 질의 방식의 점수끼리
+                continue
+            if same:
+                rivals.append(sub["match"]["score"])
+        if any(score >= own_ref for score in rivals) and _sibling_check_on():
+            reason = _SPLIT_REASON_SIBLING
+    if reason is None:
+        return decision
+    return {**decision, "match": None, "reason": reason}
+
+
+def _step_key(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().rstrip(".").strip()
