@@ -106,3 +106,81 @@ def test_fallback_job_inference_uses_business_type_names():
     assert decompose("컵을 씻으세요.", {"business_type": "빌딩 1층 카페"}).job == "cafe"
     assert decompose("빌딩 1층 카페에서 컵을 씻으세요.", {}).job == "cafe"
     assert decompose("호텔 레스토랑에서 접시를 치우세요.", {}).job != "cleaning"
+
+
+# ---- 절 단위 분할(2026-11-08) ------------------------------------------------------
+# 쉼표 없이 두 동작을 잇는 지시문을 단계로 나누고, 한 동작인 꼴(보조 용언·연속 동사·방법 동사)은
+# 그대로 둔다. 문장은 일반 문법 현상별로 하나씩 고른 것이다(평가 정답셋 문장이 아니다).
+import pytest  # noqa: E402
+
+from decompose import _split_steps  # noqa: E402
+
+
+@pytest.mark.parametrize("raw, expected", [
+    # -어서: 앞 절 대상이 없는 뒤 절에는 앞 대상을 가져오고, 조사 없는 대상엔 '을/를'을 붙인다.
+    ("박스 접어서 바닥에 테이프 붙여 주세요", ["박스를 접으세요", "바닥에 테이프를 붙여 주세요"]),
+    ("포터필터 빼서 물에 헹궈 주세요", ["포터필터를 빼세요", "포터필터를 물에 헹궈 주세요"]),
+    # -고: 뒤 절에 제 대상이 있으면 가져오지 않는다.
+    ("문을 열고 불을 켜세요", ["문을 여세요", "불을 켜세요"]),
+    # '-어'형 뒤에 다른 말(장소)이 끼면 두 동작.
+    ("수건을 개서 선반에 올려요", ["수건을 개세요", "수건을 선반에 올려요"]),
+    # 세 동작
+    ("매트를 꺼내서 털고 다시 깔아 주세요", ["매트를 꺼내세요", "매트를 터세요", "매트를 다시 깔아 주세요"]),
+    # -고 나서 / -(으)ㄴ 다음에 — 때 명사는 버린다.
+    ("손을 씻고 나서 장갑을 끼세요", ["손을 씻으세요", "장갑을 끼세요"]),
+    ("빵을 다 구운 다음에 진열대에 올려요", ["빵을 다 구우세요", "빵을 진열대에 올려요"]),
+    # 조건절은 그 절이 다스리는 단계에 남는다.
+    ("전화가 울리면 받고 반장님을 불러 주세요", ["전화가 울리면 받으세요", "반장님을 불러 주세요"]),
+    # 착용한 것은 다음 동작의 대상이 아니다.
+    ("칼을 쓸 땐 장갑을 끼고 천천히 자르세요", ["칼을 쓸 땐 장갑을 끼세요", "천천히 자르세요"]),
+    # 인용 '하고'는 경계가 아니고, 따옴표는 그대로 남는다.
+    ('전화를 받고 "네, 카페입니다" 하고 말해요', ["전화를 받으세요", '"네, 카페입니다" 하고 말해요']),
+])
+def test_clause_split(raw, expected):
+    assert _split_steps(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    # 보조 용언 — 한 동작
+    "상자를 빼 놓으세요",
+    "창고에서 컵을 꺼내 오세요",
+    "공구를 가져다 두세요",
+    "테이블을 닦아 주세요",
+    "우유를 냉장고에 넣어 두세요",
+    "이 버튼을 한번 해 보세요",
+    # 방법·수단 동사 — 뒤 동작의 방식일 뿐 따로 그림이 없다
+    "부품을 홈에 맞춰서 똑바로 꽂아요",
+    "뚜껑을 손으로 눌러서 고정해요",
+    "주문서를 보고 컵을 꺼내요",
+    # 연속 동사(띄어진 '-어'형이 바로 다음 동사에 붙음)
+    "변기를 솔로 문질러 닦으세요",
+    # 동시 동작(-며)·조건절·금지
+    "문손잡이를 소독하며 닦으세요",
+    "손님이 오면 인사하세요",
+    "빨간 상자는 만지지 말고 선생님을 부르세요",
+    # '-고 가다'(밀고 가다)·'-고 간'(두고 간 옷)은 한 덩어리
+    "카트를 포장대로 밀고 가세요",
+    "피팅룸에 두고 간 옷을 가져오세요",
+])
+def test_single_action_is_not_split(raw):
+    assert _split_steps(raw) == [raw]
+
+
+def test_split_steps_are_standalone_polite_instructions():
+    steps = [s.sentence for s in decompose("떨어진 컵을 주워서 싱크대에 넣으세요.", {}).steps]
+    assert steps == ["떨어진 컵을 주우세요", "컵을 싱크대에 넣으세요"]
+    assert all(s.endswith("세요") for s in steps)
+
+
+def test_manner_rule_can_be_turned_off_for_measurement():
+    assert _split_steps("뚜껑을 손으로 눌러서 고정해요") == ["뚜껑을 손으로 눌러서 고정해요"]
+    assert len(_split_steps("뚜껑을 손으로 눌러서 고정해요", manner=False)) == 2
+
+
+def test_clause_split_falls_back_without_verb_dictionary(monkeypatch):
+    """그림 데이터(동사 사전)를 못 읽어도 분해는 예전 규칙으로 돈다."""
+    import decompose as mod
+
+    monkeypatch.setattr(mod, "_clause_analyzer", lambda: None)
+    assert mod._split_steps("박스 접어서 바닥에 테이프 붙여 주세요") == ["박스 접어서 바닥에 테이프 붙여 주세요"]
+    assert mod._split_steps("재료를 씻고, 그릇에 담으세요") == ["재료를 씻고", "그릇에 담으세요"]

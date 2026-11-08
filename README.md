@@ -24,13 +24,13 @@ AAC 그림은 더 이상 외부 API(ARASAAC)를 쓰지 않고, **프로젝트가
 FireWall/
 ├── ai_service/        AI 하네스 (FastAPI, 8001)
 │   ├── main.py           /ai/decompose, /ai/map-symbols, /ai/aac/search, /ai/coaching
-│   ├── decompose.py      직무 원문 -> 단계 분해(LLM 우선, 실패 시 규칙 기반 폴백)
+│   ├── decompose.py      직무 원문 -> 단계 분해(LLM 우선, 실패 시 규칙 기반 — 연결 어미로 절 단위 분할)
 │   ├── llm.py             OpenAI 호출 경계(분해 프롬프트, 코칭, 임베딩)
 │   ├── local_aac.py       자체 AAC 자산 매칭(점수·채택 판정 decide())
 │   ├── embeddings.py      질의·자산 임베딩 가산 항(선택적, 자동 폴백)
 │   ├── symbols.py         local_aac 결과를 API 스키마로 변환
 │   ├── schemas.py         AI 입출력 스키마
-│   └── eval/               매칭 품질 평가 하네스(골든셋·블라인드 테스트) — eval/README.md 참고
+│   └── eval/               분해·매칭 품질 평가 하네스(골든셋·블라인드 테스트·단계 나누기) — eval/README.md 참고
 ├── backend/           백엔드 API (FastAPI, 8000)
 │   ├── main.py            직무 생성·배정·로그·대시보드·인증
 │   ├── tts.py              Google Cloud TTS 연동 및 mp3 캐싱

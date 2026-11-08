@@ -255,3 +255,55 @@ def test_clause_initial_conjunction_is_not_a_verb():
     assert "그리다" not in _verb_analyzer().lemma_roles("그리고 바닥을 닦으세요")
     # 절 가운데의 '그리고'는 동사 '그리다'다.
     assert "그리다" in _verb_analyzer().lemma_roles("그림을 그리고 색칠하세요")
+
+
+# ---- 원형 → '-(으)세요' (규칙 분해기의 앞 절 단계 문장) -----------------------------
+import pytest  # noqa: E402
+
+from korean_verbs import adnominal_forms, polite_imperative  # noqa: E402
+
+
+@pytest.mark.parametrize("lemma, expected", [
+    ("가다", "가세요"), ("꺼내다", "꺼내세요"), ("정리하다", "정리하세요"),   # 받침 없음·하다
+    ("닦다", "닦으세요"), ("놓다", "놓으세요"), ("접다", "접으세요"),         # 매개모음 '으'
+    ("열다", "여세요"), ("털다", "터세요"), ("만들다", "만드세요"),           # ㄹ 탈락
+    ("줍다", "주우세요"), ("굽다", "구우세요"), ("돕다", "도우세요"),         # ㅂ 불규칙
+    ("잡다", "잡으세요"),                                                    # ㅂ 규칙
+    ("싣다", "실으세요"), ("듣다", "들으세요"), ("닫다", "닫으세요"),         # ㄷ 불규칙/규칙
+    ("붓다", "부으세요"), ("젓다", "저으세요"), ("씻다", "씻으세요"),         # ㅅ 불규칙/규칙
+    ("누르다", "누르세요"), ("자르다", "자르세요"),                          # 르 — '-세요'엔 변화 없음
+    ("헹구다", "헹구세요"), ("쓰다", "쓰세요"), ("잠그다", "잠그세요"),       # 모음 축약·으 탈락 동사
+])
+def test_polite_imperative(lemma, expected):
+    assert polite_imperative(lemma) == expected
+
+
+def test_polite_imperative_rejects_non_lemma():
+    assert polite_imperative("닦아요") is None
+    assert polite_imperative("") is None
+
+
+def test_adnominal_forms():
+    assert "구운" in adnominal_forms("굽")
+    assert "실은" in adnominal_forms("싣")
+    assert "씻은" in adnominal_forms("씻")
+    assert "연" in adnominal_forms("열")
+    assert "정리한" in adnominal_forms("정리하")
+
+
+@pytest.mark.parametrize("raw, first", [
+    # 활용형(모음 축약·르·ㄷ·ㅂ·ㅅ·으 탈락) → 원형 → '-(으)세요' 왕복
+    ("컵을 헹궈서 선반에 두세요", "컵을 헹구세요"),
+    ("고리를 당겨서 문을 여세요", "고리를 당겨서 문을 여세요"),   # 당기다는 방법 동사 — 안 나눔
+    ("상자를 실어서 창고에 넣으세요", "상자를 실으세요"),
+    ("쓰레기를 주워서 봉투에 넣으세요", "쓰레기를 주우세요"),
+    ("물을 부어서 뚜껑을 닫으세요", "물을 부으세요"),
+    ("자물쇠를 잠가서 열쇠를 반납하세요", "자물쇠를 잠그세요"),
+    ("수건을 개어서 선반에 올려요", "수건을 개세요"),
+    ("상자를 열고 물건을 꺼내세요", "상자를 여세요"),
+    ("책상을 정리해서 닦으세요", "책상을 정리하세요"),
+])
+def test_split_conjugates_connective_form(raw, first):
+    from decompose import _split_steps
+
+    assert _split_steps(raw)[0] == first
