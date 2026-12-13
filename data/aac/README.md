@@ -197,5 +197,5 @@ ASCII 기반의 안정적인 내부 ID로 다시 저장합니다.
 다시 만들지 않으면 서비스가 어긋난 벡터를 쓰지 않고 임베딩을 끈다(규칙 점수와 임베딩 없는 임계값으로 동작).
 
     cd ai_service
-    python ../scripts/build_aac_embeddings.py           # 만들기(로컬 모델, 1,160장 ≈ 35초. 처음 한 번 모델 내려받기)
+    python ../scripts/build_aac_embeddings.py           # 만들기(로컬 모델, 1,213장 ≈ 35초. 처음 한 번 모델 내려받기)
     python ../scripts/build_aac_embeddings.py --check   # 낡았는지 확인(모델 호출 없음)
